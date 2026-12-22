@@ -376,6 +376,14 @@ class Ears {
     this.rec = null;
     this.onState('off');
   }
+  // Throw away what the recognizer has heard so far (JARVIS's own voice) and start listening fresh.
+  flush() {
+    const rec = this.rec;
+    if (!rec) return;
+    rec.onresult = null;
+    this.onInterim('');
+    try { rec.abort(); } catch { /* already stopped */ }
+  }
   spawn() {
     const rec = new SR();
     rec.continuous = true;
@@ -384,6 +392,7 @@ class Ears {
     rec.lang = settings.lang || navigator.language || 'en-US';
     rec.onstart = () => { this.backoff = 250; this.onState('on'); };
     rec.onresult = (e) => {
+      if (rec !== this.rec) return; // flushed: these are leftovers of JARVIS's own voice
       let interim = '';
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const r = e.results[i];
@@ -557,6 +566,7 @@ function setProgress(text) { $('#progressLine').textContent = text; }
 // ------------------------------------------------------------------ speech wiring
 const mouth = new Mouth((speaking) => {
   app.speaking = speaking;
+  if (!speaking) ears.flush(); // the recognizer heard JARVIS talking: start fresh for the user
   if (!speaking && app.followUp && !app.busy) {
     app.followUp = false;
     armListening(followUpMs(), false);
@@ -623,9 +633,6 @@ function pause() {
   refreshState();
 }
 const FILLER_RE = /^(?:u+m+|u+h+|h+m+|a+h+|e+r+|m+h*m+)[.!?]*$/i;
-// Short replies that should cut JARVIS off even though they're one word.
-const SHORT_RE = /^(?:yes|yeah|yep|yup|no|nope|nah|okay|ok|sure|wait|hold on|hang on|go ahead|do it|correct|right|exactly|thanks|thank you)\b/i;
-const wordCount = (t) => echo.norm(t).split(' ').filter(Boolean).length;
 
 // Echo guard: the microphone hears JARVIS's own voice. Speech recognition rarely transcribes it word for word, so
 // compare word by word with what JARVIS is saying right now (or finished saying a moment ago).
@@ -642,7 +649,7 @@ const echo = {
   },
   live() {
     const now = Date.now();
-    return this.items.filter((i) => !i.end || now - i.end < 1200);
+    return this.items.filter((i) => !i.end || now - i.end < 3000);
   },
   // Share of the heard words that JARVIS is saying (0..1).
   overlap(heard) {
@@ -667,14 +674,70 @@ function shareHeard(text, final = false) {
   app.link.send({ type: 'heard', text });
 }
 
+// While JARVIS talks, the microphone hears its voice too, and speech recognition can't tell the two apart.
+// So while it talks, only a clear interrupt counts: its name, "stop", "wait", "hold on". Everything else heard
+// meanwhile is JARVIS itself, and it's thrown away when JARVIS stops talking (ears.flush()).
+const INTERRUPT_RE = /(?:^|[\s,.!?])(stop|enough|be quiet|quiet|shut up|cancel|never ?mind|wait|hold on|hang on|one sec(?:ond)?|excuse me|pause)[\s.,!?]*$/i;
+const HALT_RE = /^(?:stop|enough|be quiet|quiet|shut up|cancel|never ?mind)$/i;
+const letters = (t) => t.replace(/[^\p{L}\p{N}]/gu, '').length;
+
+// "Jarvis", "stop", "wait"… at the end of what was heard, unless JARVIS itself just said that word.
+function interruptIn(text) {
+  const tail = text.trim().split(/\s+/).slice(-4).join(' ');
+  const wake = tail.match(wakeRegex());
+  const m = wake ? null : tail.match(INTERRUPT_RE);
+  if (!wake && !m) return null;
+  const word = wake ? 'jarvis' : echo.norm(m[1]);
+  const saying = mouth.said && !mouth.said.end ? [mouth.said] : echo.live(); // the sentence being spoken now
+  if (!wake && saying.some((i) => i.n.includes(word))) return null;
+  return { halt: !wake && HALT_RE.test(word) };
+}
+
+function interruptSpeech(how) {
+  dropPending();
+  if (how.halt) { stopAll(false); if (settings.stayActive) pause(); else disarm(); return; }
+  mouth.cancel(); // stop talking and listen
+  if (settings.stayActive) activate(false); else armListening(8000, false);
+}
+
+// Everything said in one go becomes one request: wait for a short pause (longer if the sentence trails off
+// on "and", "because"…) and send the whole thing, instead of sending each fragment the recognizer finalizes.
+const pending = { text: '', timer: null };
+const DANGLING_RE = /\b(?:and|but|or|so|because|then|to|the|a|an|of|with|for|my|your|that|which|if|when|about|in|on|at|is|are|was|i|um|uh|like)[\s.,]*$/i;
+function queueSpeech(t) {
+  pending.text = (pending.text ? pending.text + ' ' : '') + t;
+  $('#interim').textContent = pending.text;
+  clearTimeout(pending.timer);
+  pending.timer = setTimeout(sendPending, DANGLING_RE.test(pending.text) ? 2400 : 1100);
+}
+function sendPending() {
+  clearTimeout(pending.timer);
+  const t = pending.text.trim();
+  pending.text = '';
+  $('#interim').textContent = '';
+  if (!t || FILLER_RE.test(t) || letters(t) < 2) return;
+  if (app.awaiting) disarm();
+  shareHeard(t, true);
+  submitCommand(t); // a new request interrupts whatever JARVIS was doing
+}
+function dropPending() {
+  clearTimeout(pending.timer);
+  pending.text = '';
+}
+
 function onFinal(text) {
   const t = text.trim();
   if (!t) return;
-  $('#interim').textContent = '';
-  if (echo.matches(t)) return; // JARVIS hearing itself
+  if (app.speaking) {
+    const how = interruptIn(t);
+    if (how) interruptSpeech(how);
+    return;
+  }
+  if (echo.matches(t)) return; // the tail end of JARVIS's own voice
 
   // "stop" stops whatever JARVIS is doing and pauses it until the wake word.
   if (isStop(t)) {
+    dropPending();
     stopAll(false);
     if (settings.stayActive) pause(); else disarm();
     return;
@@ -685,50 +748,40 @@ function onFinal(text) {
     // "Jarvis, open Notepad" or "Open Notepad, Jarvis": take the words after the wake word, else before it.
     const after = t.slice(m.index + m[0].length).trim();
     const before = t.slice(0, m.index).replace(/[\s,.!?:;-]+$/, '').trim();
-    const cmd = after.replace(/[^\p{L}\p{N}]/gu, '').length >= 2 ? after : before;
-    if (app.speaking) mouth.cancel();
-    if (settings.stayActive) activate(); else disarm();
-    if (cmd.replace(/[^\p{L}\p{N}]/gu, '').length < 2) { if (!settings.stayActive) armListening(); return; }
-    submitCommand(cmd);
+    const cmd = letters(after) >= 2 ? after : before;
+    if (settings.stayActive) activate(); else if (!app.awaiting) armListening(10000);
+    if (letters(cmd) >= 2) queueSpeech(cmd);
     return;
   }
 
-  if (FILLER_RE.test(t) || t.replace(/[^\p{L}\p{N}]/gu, '').length < 2) return;
-  const bargedIn = Date.now() - (app.bargeIn || 0) < 15000;
-  if (app.speaking && !bargedIn) {
-    // Talking over JARVIS: in active mode a sentence, or a short reply like "no" or "wait", interrupts it.
-    if (!app.active || (wordCount(t) < 2 && !SHORT_RE.test(t))) return;
-  }
-  if (app.active || bargedIn) {
-    app.bargeIn = 0;
-    shareHeard(t, true);
-    submitCommand(t); // interrupts whatever JARVIS was saying or doing
-    return;
-  }
-  if (app.awaiting) {
-    disarm();
-    submitCommand(t);
+  if (FILLER_RE.test(t) || letters(t) < 2) return;
+  if (app.active || app.awaiting) {
+    if (app.awaiting) { clearTimeout(awaitTimer); awaitTimer = setTimeout(disarm, 10000); }
+    queueSpeech(t);
   }
   // Otherwise JARVIS is paused and this wasn't addressed to it: ignore.
 }
 
 function onInterim(text) {
   const el = $('#interim');
-  if (!text) { el.textContent = ''; return; }
+  if (!text) { if (!pending.text) el.textContent = ''; return; }
+  if (app.speaking) {
+    const how = interruptIn(text);
+    if (how) interruptSpeech(how);
+    return; // anything else heard while JARVIS talks is JARVIS itself
+  }
   if (echo.matches(text)) return;
   const addressed = wakeRegex().test(text);
-  const stopping = isStop(text);
-  const talking = app.active && (wordCount(text) >= 2 || SHORT_RE.test(text.trim()));
-  if (app.speaking && (addressed || stopping || talking)) {
-    mouth.cancel(); // barge-in: the user is talking, so JARVIS stops talking and listens
-    app.bargeIn = Date.now();
-  }
-  if (addressed || stopping || app.active || app.awaiting) {
-    el.textContent = text;
-    shareHeard(text);
+  if (addressed || app.active || app.awaiting) {
+    el.textContent = (pending.text ? pending.text + ' ' : '') + text;
+    shareHeard(el.textContent);
+    if (pending.text) { // still talking: hold the request until they finish
+      clearTimeout(pending.timer);
+      pending.timer = setTimeout(sendPending, 2500);
+    }
     if (addressed && !app.active && !app.awaiting) {
       if (settings.stayActive) activate(false);
-      else { app.awaiting = true; clearTimeout(awaitTimer); awaitTimer = setTimeout(disarm, 8000); }
+      else { app.awaiting = true; clearTimeout(awaitTimer); awaitTimer = setTimeout(disarm, 10000); }
       refreshState();
     }
   }
@@ -800,7 +853,7 @@ setInterval(() => { orb.level = app.speaking ? 0 : mic.level() * (ears.wanted ? 
 function submitCommand(text) {
   text = text.trim();
   if (!text) return;
-  addMsg('user', text);
+  app.lastUserEl = addMsg('user', text);
   mouth.cancel();
   app.replyEl = null;
   app.replyText = '';
@@ -886,6 +939,10 @@ function handleEvent(ev) {
       if (ev.reset) app.progress = '';
       app.progress += ev.text || '';
       setProgress(app.progress.trim().slice(-140));
+      break;
+    case 'ignored': // Claude recognized JARVIS's own voice, not the user's: forget that "request"
+      app.lastUserEl?.remove();
+      app.lastUserEl = null;
       break;
     case 'say':
       mouth.flush();
