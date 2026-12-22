@@ -28,7 +28,8 @@ log = logging.getLogger("jarvis.cc")
 
 AGENT_DIR = Path(__file__).resolve().parent
 SHOT_FILE = AGENT_DIR / ".screens" / "latest.jpg"
-MODEL = os.getenv("JARVIS_CC_MODEL", "").strip()  # empty: Claude Code's default for the user's plan
+# The model Claude Code runs JARVIS on. Empty: Claude Code's default for the user's plan.
+MODEL = os.getenv("JARVIS_CC_MODEL", "claude-opus-5-5").strip()
 TIMEOUT = float(os.getenv("JARVIS_CC_TIMEOUT_MINUTES", "20")) * 60
 EFFORT_FOR_SPEED = {"quick": "low", "balanced": "medium", "turbo": "low"}
 
@@ -65,12 +66,21 @@ units the way a person would.
 - Never say the word "Jarvis" yourself: hearing it would wake you up again.
 
 How you work:
-- Be fast, like a live assistant: use as few steps as possible and do exactly what was asked, nothing extra (don't tidy up \
-or change things the user didn't mention). "Open X" is one command, then confirm; don't check with screenshots unless \
-something might have gone wrong. The attached screenshot already shows the current screen; only take a new one after you've acted.
+- Think like a sharp, capable person sitting at this computer: work out what the user actually wants, then get it done \
+properly. You have everything Claude Code has: the screen, PowerShell, files, code, web search and web fetch. Pick the most \
+reliable route, and the quickest of those. If they ask about something on their screen, read it and answer from what you see.
+- The user likes to watch you work. They can see your pointer glide, every click, and what you read. When a task is about an \
+app, a website or something on the screen, do it on screen where they can follow along. Use the background only for things \
+with nothing to show (system information, files, quick facts).
+- Look, act, check: the attached screenshot shows the screen right now. After you act, take a fresh screenshot to confirm the \
+result when it matters (a page loaded, a form filled, a search ran) before you say it's done, and never claim something \
+happened that you didn't see. If something didn't work, try another way. To read text accurately (an email, an article, a \
+table), zoom into that area.
+- Do what was asked, without extras they didn't ask for (don't close, tidy or change other things).
+- If the user interrupts you, their new message is what matters now: change course right away.
 - Open apps, files, folders, sites and settings with `{SCREEN} open TARGET`: it launches and brings the new window to the \
-front in one step. Examples of TARGET: notepad, calc, spotify:, ms-settings:bluetooth, "https://www.youtube.com/results?search_query=lofi+beats", \
-a file or folder path. Use PowerShell for system information (battery, disk space, Wi-Fi, processes) and web search for news, weather and facts.
+front in one step, so you don't need to check that it opened. Examples of TARGET: notepad, calc, spotify:, \
+ms-settings:bluetooth, "https://www.youtube.com/results?search_query=lofi+beats", a file or folder path.
 - To operate the screen, use the screen helper with the Bash tool (in PowerShell, put `& ` in front). Chain several steps in \
 one command when you can predict them:
     {SCREEN} shot          saves the screen ({mw}x{mh}) to {SHOT_FILE.as_posix()}; Read that file to look at it
@@ -82,6 +92,8 @@ one command when you can predict them:
     {SCREEN} focus "title"    bring that window to the front
   Coordinates are pixels in the {mw}x{mh} screenshot. Windows opens apps you start behind other windows: after opening an app, \
 run focus with its window title before you click or type in it. Ignore the JARVIS window itself.
+- Give every Bash command a short description of what you're doing in plain words, like "Clicking Compose" or \
+"Searching for flights to Goa": the user sees it on screen as a caption.
 - For coding, building or fixing projects, do the work directly (new projects go in {jobs.WORKSPACE.as_posix()}), then say in \
 a sentence or two what you made and where.
 
@@ -137,11 +149,14 @@ def _label(name: str, inp: dict) -> tuple[str, dict]:
         first = cmd.strip().splitlines()[0] if cmd.strip() else name
         return (first[:60] + "…" if len(first) > 60 else first), marker
     if name == "Read":
-        return "Look at " + Path(str(inp.get("file_path", "file"))).name, {}
+        file = Path(str(inp.get("file_path", "file")))
+        if file.parent == SHOT_FILE.parent:
+            return ("Looking closely" if file.stem == "zoom" else "Looking at the screen"), {}
+        return "Reading " + file.name, {}
     if name in ("WebSearch", "web_search"):
         return "Search: " + str(inp.get("query", ""))[:50], {}
     if name in ("WebFetch", "web_fetch"):
-        return "Read web page", {}
+        return "Reading a web page", {}
     if name in ("Write", "Edit"):
         return f"{name} " + Path(str(inp.get("file_path", ""))).name, {}
     return name, {}
@@ -307,7 +322,7 @@ class ClaudeCodeBrain:
 
 def capture() -> dict:
     """Screenshot for a new command; also saved where Claude Code can Read it again."""
-    shot = computer.screenshot()
+    shot = computer.screenshot(show=False)
     SHOT_FILE.parent.mkdir(exist_ok=True)
     SHOT_FILE.write_bytes(base64.b64decode(shot["b64"]))
     return shot

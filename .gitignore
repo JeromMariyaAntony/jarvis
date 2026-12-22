@@ -16,3 +16,4 @@ agent/jarvis.log*
 Thumbs.db
 .vscode/
 .idea/
+agent/overlay.log

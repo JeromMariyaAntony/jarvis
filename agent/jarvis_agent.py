@@ -38,6 +38,7 @@ from aiohttp import WSMsgType, web  # noqa: E402
 import cc_brain  # noqa: E402
 import computer  # noqa: E402
 import jobs  # noqa: E402
+import overlay  # noqa: E402
 import pc_tools  # noqa: E402
 import remote  # noqa: E402
 
@@ -71,7 +72,7 @@ SPEED_MODES = {
     "balanced": {"effort": "medium", "fast": False},
     "turbo": {"effort": "low", "fast": True},  # fast mode: quicker output, 2x token price
 }
-DEFAULT_SPEED = os.getenv("JARVIS_SPEED", "quick").strip().lower()
+DEFAULT_SPEED = os.getenv("JARVIS_SPEED", "balanced").strip().lower()
 # Which brain runs commands: auto (the API when credentials exist, else Claude Code) | api | claude_code
 BRAIN = os.getenv("JARVIS_BRAIN", "auto").strip().lower()
 if DEFAULT_SPEED not in SPEED_MODES:
@@ -139,7 +140,7 @@ Be yourself, the warm, curious, genuinely helpful Claude, just in spoken form.
 - The JARVIS window itself (a dark HUD) may be visible on screen. Ignore it and never close it. It often has keyboard focus when a command arrives, so click into or switch to the target window before typing or using shortcuts.
 
 # How you act
-- Be fast, like a live assistant: as few steps as possible, and do exactly what was asked, nothing extra.
+- Work like a sharp, capable assistant: understand what the user actually wants and get it done properly, by the most reliable route and the quickest of those. Do what was asked, without extras they didn't ask for. If the user interrupts you, their new message is what matters now.
 - Take the fastest reliable path: `open_app` to launch programs, `open_url` for websites and in-site searches (for example https://www.youtube.com/results?search_query=lofi+beats), `run_shell` ({shell}) for system info, files, settings and automation, and keyboard shortcuts over mouse navigation.
 - Use the computer tools (screenshot, clicks, type, key, scroll, zoom) for anything that needs seeing or operating the UI. Batch predictable steps in one turn, for example click a field, type, press Return, then take a screenshot only when you need to check the result.
 - After launching an app or loading a page, wait a second or two before acting on it, and verify with a screenshot when it matters.
@@ -280,6 +281,7 @@ class Jarvis:
         self.clients: set[web.WebSocketResponse] = set()
         self.messages: list = []
         self.task: asyncio.Task | None = None
+        self.reply_text = ""  # the reply so far, for overlay subtitles
         self.speed = DEFAULT_SPEED
         self.last_activity = time.monotonic()
         self.tunnel: remote.Tunnel | None = None
@@ -302,11 +304,33 @@ class Jarvis:
         return self.client
 
     async def broadcast(self, event: dict) -> None:
+        self._to_overlay(event)
         for ws in list(self.clients):
             try:
                 await ws.send_json(event)
             except Exception:
                 self.clients.discard(ws)
+
+    def _to_overlay(self, event: dict) -> None:
+        """Mirror what JARVIS is doing on the on-screen overlay (status glow, step captions, subtitles)."""
+        kind = event.get("type")
+        if kind == "status":
+            overlay.notify("state", state=event.get("state"))
+        elif kind == "action" and event.get("label"):
+            overlay.notify("caption", text=event["label"], kind="action")
+        elif kind == "say" and event.get("text"):
+            overlay.notify("caption", text=event["text"], kind="say")
+        elif kind == "delta":
+            self.reply_text += str(event.get("text", ""))
+        elif kind in ("done", "stopped"):
+            overlay.notify("state", state="idle")
+            if self.reply_text.strip():
+                overlay.notify("caption", text=self.reply_text.strip()[:1500], kind="say")
+            elif kind == "stopped":
+                overlay.notify("caption", text="Stopped", kind="info")
+            self.reply_text = ""
+        elif kind == "error" and event.get("message"):
+            overlay.notify("caption", text=event["message"], kind="error")
 
     @property
     def busy(self) -> bool:
@@ -371,7 +395,12 @@ class Jarvis:
         return result(True, "Key accepted. All systems online. Just call my name and tell me what you need.")
 
     async def submit(self, text: str) -> None:
+        interrupted = self.busy
         await self.stop(announce=False)  # a new command interrupts the running one
+        self.reply_text = ""
+        if interrupted:
+            log.info("Interrupted by a new command.")
+            text = f"(I interrupted you, so what you were doing was stopped.) {text}"
         brain = self.brain()
         if brain is None:
             await self.broadcast({"type": "error", "message": NEED_KEY_MESSAGE, "need_key": True})
@@ -446,7 +475,7 @@ class Jarvis:
             content: list = [{"type": "text", "text": f"{prefix} {text}"}]
             if AUTO_SCREENSHOT:
                 try:
-                    shot = await asyncio.to_thread(computer.screenshot)
+                    shot = await asyncio.to_thread(computer.screenshot, False)
                     content[0]["text"] += "\n\n(Attached: a screenshot of the screen right now.)"
                     content.append(image_block(shot))
                     await self.broadcast(screen_event(shot))
@@ -709,6 +738,10 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                     await jarvis.submit(text)
             elif kind == "stop":
                 await jarvis.stop()
+            elif kind == "heard":  # what the user is saying right now, for the on-screen caption
+                heard = " ".join(str(data.get("text", "")).split())[:200]
+                if heard:
+                    overlay.notify("caption", text=f"You: {heard}", kind="user")
             elif kind == "reset":
                 await jarvis.reset()
             elif kind == "settings":
@@ -808,12 +841,22 @@ async def on_startup(_: web.Application) -> None:
     if OPEN_UI != "none":
         open_ui()
     asyncio.create_task(watch_for_wake())
+    jarvis.overlay_proc = overlay.launch()
+    if jarvis.overlay_proc:
+        log.info("On-screen overlay on (set JARVIS_OVERLAY=false to turn it off).")
     if jarvis.brain() == "claude_code":
         asyncio.create_task(jarvis.cc.warm())  # first reply comes quicker
 
 
 async def on_cleanup(_: web.Application) -> None:
     jarvis.cc.close()
+    proc = getattr(jarvis, "overlay_proc", None)
+    if proc and proc.poll() is None:
+        overlay.notify("quit")
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
     if jarvis.tunnel:
         jarvis.tunnel.stop()
 

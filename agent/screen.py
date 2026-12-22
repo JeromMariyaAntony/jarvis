@@ -73,6 +73,7 @@ def _open_windows() -> list[tuple[int, str]]:
 
 def focus(title: str) -> str:
     """Bring a window to the front. Windows keeps apps opened by background programs behind others."""
+    computer.overlay.notify("caption", text=f"Switching to {title.strip()[:50]}", kind="action")
     if not computer.IS_WIN:
         raise computer.ActionError("focus is only available on Windows")
     import ctypes
@@ -112,6 +113,7 @@ def _bring_forward(hwnd: int) -> bool:
 
 def open_target(target: str) -> str:
     """Launch something and bring the window it opens to the front (Windows hides apps started in the background)."""
+    computer.overlay.notify("caption", text=f"Opening {target.strip()[:60]}", kind="action")
     import os
 
     target = target.strip().strip('"')

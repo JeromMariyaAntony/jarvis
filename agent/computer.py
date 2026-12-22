@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import io
+import math
 import os
 import sys
 import time
@@ -32,9 +33,15 @@ import pyautogui  # noqa: E402
 import pyperclip  # noqa: E402
 from PIL import Image  # noqa: E402
 
+import overlay  # noqa: E402
+
 # Slamming the mouse into a screen corner aborts the running action (emergency stop).
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.02
+pyautogui.MINIMUM_SLEEP = 0.01  # smoother glides (default is 20 steps a second)
+
+# The pointer glides to its target so the user can follow it; this is the longest glide in seconds (0 = jump).
+GLIDE = max(0.0, float(os.getenv("JARVIS_CURSOR_GLIDE", "0.4")))
 
 MAX_LONG_EDGE = int(os.getenv("JARVIS_SCREENSHOT_MAX_EDGE", "1366"))
 JPEG_QUALITY = int(os.getenv("JARVIS_SCREENSHOT_QUALITY", "82"))
@@ -91,9 +98,15 @@ def _encode(img: Image.Image) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def screenshot() -> dict:
-    """Full primary display, scaled to model space. Returns {'b64','w','h'}."""
+def screenshot(show: bool = True) -> dict:
+    """Full primary display, scaled to model space. Returns {'b64','w','h'}.
+
+    show: play the overlay's reading sweep (off for the passive snapshot taken with each command).
+    """
     img = _grab_full()
+    if show:
+        overlay.notify("scan")
+        overlay.notify("caption", text="Reading the screen", kind="action")
     mw, mh = model_size()
     if img.size != (mw, mh):
         img = img.resize((mw, mh), Image.Resampling.LANCZOS)
@@ -116,6 +129,8 @@ def zoom(region) -> dict:
         min(ch, round(y1 * ch / mh)),
     )
     crop = img.crop(box)
+    overlay.notify("zoom", box=list(box))
+    overlay.notify("caption", text="Reading this part closely", kind="action")
     scale = min(mw / crop.width, mh / crop.height)
     crop = crop.resize((max(1, round(crop.width * scale)), max(1, round(crop.height * scale))),
                        Image.Resampling.LANCZOS)
@@ -200,9 +215,9 @@ class _Held:
 def _type_text(text: str) -> None:
     if not text:
         return
-    simple = len(text) <= 40 and all(32 <= ord(c) < 127 or c in "\n\t" for c in text)
+    simple = len(text) <= 60 and all(32 <= ord(c) < 127 or c in "\n\t" for c in text)
     if simple:
-        pyautogui.write(text, interval=0.006)
+        pyautogui.write(text, interval=0.018)  # quick, but you can watch it type
         return
     # Long or non-ASCII text: paste via the clipboard (instant, Unicode-safe), then restore it.
     try:
@@ -221,13 +236,26 @@ def _type_text(text: str) -> None:
 
 # --------------------------------------------------------------------------- dispatch
 
+def _glide(x: int, y: int) -> None:
+    """Move the pointer to (x, y) in a smooth, visible glide, marking the target on the overlay."""
+    overlay.notify("aim", x=x, y=y)
+    cx, cy = pyautogui.position()
+    distance = math.hypot(x - cx, y - cy)
+    if GLIDE <= 0 or distance < 3:
+        pyautogui.moveTo(x, y)
+    else:
+        pyautogui.moveTo(x, y, duration=min(GLIDE, max(0.15, distance / 2600)), tween=pyautogui.easeInOutQuad)
+
+
 def _click(inp: dict, button: str = "left", clicks: int = 1) -> None:
     with _Held(inp.get("text")):
         if inp.get("coordinate") is not None:
             x, y = _to_screen(inp["coordinate"])
-            pyautogui.click(x=x, y=y, button=button, clicks=clicks, interval=0.06)
+            _glide(x, y)
         else:
-            pyautogui.click(button=button, clicks=clicks, interval=0.06)
+            x, y = pyautogui.position()
+        pyautogui.click(x=x, y=y, button=button, clicks=clicks, interval=0.06)
+        overlay.notify("click", x=x, y=y)
 
 
 def _scroll(inp: dict) -> None:
@@ -242,6 +270,11 @@ def _scroll(inp: dict) -> None:
     clicks = sign * amount * (120 if IS_WIN else 1)
     extra = None if direction in ("up", "down") else "shift"
     keys = "+".join(k for k in (inp.get("text"), extra) if k) or None
+    if inp.get("coordinate") is not None:
+        x, y = _to_screen(inp["coordinate"])
+        _glide(x, y)
+        overlay.notify("moved")
+    overlay.notify("caption", text=f"Scrolling {direction}", kind="action")
     with _Held(keys):
         if IS_MAC and direction in ("left", "right"):
             pyautogui.hscroll(-sign * amount)
@@ -270,15 +303,18 @@ def execute(name: str, inp: dict) -> dict | str:
     elif name == "triple_click":
         _click(inp, clicks=3)
     elif name == "mouse_move":
-        pyautogui.moveTo(*_to_screen(inp.get("coordinate")), duration=0.1)
+        _glide(*_to_screen(inp.get("coordinate")))
+        overlay.notify("moved")
     elif name == "left_click_drag":
         sx, sy = _to_screen(inp.get("start_coordinate"))
         ex, ey = _to_screen(inp.get("coordinate"))
         with _Held(inp.get("text")):
-            pyautogui.moveTo(sx, sy)
+            _glide(sx, sy)
             pyautogui.mouseDown()
-            pyautogui.moveTo(ex, ey, duration=0.35)
+            overlay.notify("aim", x=ex, y=ey)
+            pyautogui.moveTo(ex, ey, duration=max(0.35, GLIDE), tween=pyautogui.easeInOutQuad)
             pyautogui.mouseUp()
+            overlay.notify("click", x=ex, y=ey)
     elif name == "left_mouse_down":
         pyautogui.mouseDown()
     elif name == "left_mouse_up":
@@ -289,10 +325,14 @@ def execute(name: str, inp: dict) -> dict | str:
         text = inp.get("text")
         if not isinstance(text, str):
             raise ActionError("type needs a text string")
+        shown = " ".join(text.split())
+        overlay.notify("caption", text=f"Typing “{shown[:60]}{'…' if len(shown) > 60 else ''}”", kind="action")
         _type_text(text)
     elif name == "key":
         combo = parse_combo(inp.get("text", ""))
         repeat = max(1, min(int(inp.get("repeat") or 1), 100))
+        keys = " + ".join(k.capitalize() if len(k) > 1 else k.upper() for k in combo)
+        overlay.notify("caption", text=f"Pressing {keys}" + (f" ×{repeat}" if repeat > 1 else ""), kind="action")
         for _ in range(repeat):
             pyautogui.hotkey(*combo) if len(combo) > 1 else pyautogui.press(combo[0])
     elif name == "hold_key":

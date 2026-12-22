@@ -25,7 +25,8 @@ out loud. It works like ChatGPT's *Skydive* and runs on your own Windows PC, pow
 | **Fast paths** | Launches apps, opens sites and runs PowerShell directly instead of clicking around, so common requests finish in seconds. |
 | **Claude Code jobs** | Coding and project work (apps, websites, scripts, bug fixes, refactors) goes to Claude Code running headless in the background. JARVIS stays free and announces the result when it's done. |
 | **Web knowledge** | Web search and page reading for news, weather, prices and scores. |
-| **Talks like Claude** | Warm, natural replies in a neural voice (Edge's "Natural" voices on Windows). It stays active: everything you say is a command, with no wake word needed, until you say "stop". Then it pauses until you say "Jarvis" again. Say "stop" or "Jarvis…" to cut it off mid-sentence. |
+| **Talks like Claude** | Warm, natural replies in a neural voice (Edge's "Natural" voices on Windows). It stays active: everything you say is a command, with no wake word needed, until you say "stop". Then it pauses until you say "Jarvis" again. Start talking while it's speaking or working and it stops and listens; it tells its own voice from yours by comparing the words. |
+| **Shows its work** | While JARVIS operates your computer, the screen edges glow, the pointer glides visibly to each target, a ring marks every click, a sweep shows when it reads the screen, a frame marks what it zooms into, and captions show each step, what it says and what you say. The overlay ignores the mouse and is hidden from screenshots, so JARVIS never sees it. Preview: `python agent/overlay.py --demo`. |
 | **Phone** | Use JARVIS on your phone, either on its own (browser mode) or as a remote control for your laptop through a secure tunnel. |
 
 ## How it works
@@ -77,7 +78,7 @@ Double-click **`install-autostart.bat`**. From then on JARVIS starts silently wh
 Without an API key, JARVIS runs each command through Claude Code (`claude -p`) on the login Claude Code already uses. Usage counts toward your Claude plan's limits, with no API billing.
 
 - **Capabilities:** it can do everything Claude Code can: PowerShell, files, coding and web search. It sees and operates the screen through `agent/screen.py` (screenshot, click, type, scroll, focus a window), so the Vision panel and action timeline still work.
-- **Speed:** one Claude Code session stays open, and every command arrives with a live screenshot. Questions are answered in about a second, opening an app takes about 3 seconds, and multi-step clicking takes longer. **Quick** (the default) thinks least; **Balanced** thinks more for harder tasks.
+- **Speed:** one Claude Code session stays open, and every command arrives with a live screenshot. Questions are answered in about a second, opening an app takes about 3 seconds, and multi-step clicking takes longer. It runs on Claude Opus 5.5. **Balanced** (the default) thinks things through; **Quick** answers faster with less thinking.
 - **Memory:** the conversation continues across commands and starts fresh after 30 idle minutes, or when you press reset.
 - **Switching:** add an API key at any time and JARVIS switches to the API automatically. Set `JARVIS_BRAIN` to force one mode.
 
@@ -131,7 +132,9 @@ JARVIS operates your real computer with your permissions. Built-in guardrails:
 | `JARVIS_CLAUDE_CODE_PERMISSION_MODE` | `auto` | `auto`, `acceptEdits` or `bypassPermissions`. |
 | `JARVIS_BRAIN` | `auto` | `auto` (the API when a key or sign-in exists, otherwise Claude Code), `api` or `claude_code`. |
 | `JARVIS_MODEL` | `claude-opus-5-5` | Claude model for the API mode. |
-| `JARVIS_CC_MODEL` | — | Model for Claude Code mode (empty: Claude Code's default for your plan). |
+| `JARVIS_CC_MODEL` | `claude-opus-5-5` | Model for Claude Code mode (empty: Claude Code's default for your plan). |
+| `JARVIS_OVERLAY` | `true` | Show JARVIS's work on screen (glow, pointer, click rings, captions). Windows only. |
+| `JARVIS_CURSOR_GLIDE` | `0.4` | Longest pointer glide in seconds, so you can follow it. `0` jumps instantly. |
 | `JARVIS_PORT` | `8765` | Local port. |
 
 **Cost:** JARVIS uses Claude Opus 5.5 ($4 input / $20 output per million tokens; cached input is much cheaper). Each screenshot is about 1,400 input tokens, so a simple command costs a cent or two and a long multi-step task more. Turbo mode doubles the token price. Claude Code mode and Claude Code jobs use your Claude plan instead, with no API charges.
@@ -155,6 +158,7 @@ agent/            Python desktop agent
   remote.py         optional phone tunnel + QR code
   cc_brain.py       Claude Code mode (no API key)
   screen.py         screen helper used in Claude Code mode
+  overlay.py        on-screen overlay that shows JARVIS at work
 web/              Static HUD (GitHub Pages + served locally)
   index.html, styles.css, app.js   voice, orb, live vision, agent link
   brain-browser.js                 browser mode (no agent)
