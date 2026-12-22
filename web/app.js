@@ -18,7 +18,7 @@ const DEFAULTS = {
   wake: !IS_MOBILE, // phones: tap the orb to talk (always-on listening drains battery and beeps on Android)
   wakeWord: 'jarvis',
   speak: true,
-  converse: true, // after a reply, keep listening for a follow-up without the wake word
+  stayActive: true, // once awake, treat everything said as a command until the user says "stop"
   speed: 'quick',
   speedChosen: false,
   booted: false,
@@ -536,7 +536,7 @@ function refreshState() {
   if (Date.now() < app.errorUntil) s = 'error';
   else if (app.speaking) s = 'speaking';
   else if (app.busy) s = app.phase;
-  else if (app.awaiting) s = 'listening';
+  else if (app.active || app.awaiting) s = 'listening';
   body.dataset.state = s;
   body.classList.toggle('busy', app.busy);
   orb.state = s;
@@ -553,6 +553,7 @@ function setProgress(text) { $('#progressLine').textContent = text; }
 // ------------------------------------------------------------------ speech wiring
 const mouth = new Mouth((speaking) => {
   app.speaking = speaking;
+  if (!speaking) app.spokeUntil = Date.now();
   if (!speaking && app.followUp && !app.busy) {
     app.followUp = false;
     armListening(followUpMs(), false);
@@ -567,12 +568,14 @@ function wakeRegex() {
   const words = (WAKE_VARIANTS[w] || [w]).map(escapeRe).join('|');
   return new RegExp(`(?:\\b(?:hey|hi|ok|okay|yo)\\s+)?\\b(?:${words})\\b[\\s,.!?:;-]*`, 'i');
 }
-const STOP_RE = /^(?:(?:ok(?:ay)?|please|jarvis|hey)[\s,]+)*(?:stop|cancel|abort|halt|never\s*mind|shut up|be quiet|quiet|enough)\b/i;
-const isStop = (t) => t.length < 40 && STOP_RE.test(t.trim());
+// Only a whole stop phrase counts ("stop", "okay stop listening", "that's all, thanks"); "stop the music" or
+// "cancel my meeting" are commands for Claude.
+const STOP_RE = /^(?:(?:ok(?:ay)?|please|jarvis|hey|alright|all right)[\s,]+)*(?:stop(?: it| that| listening| talking)?|cancel(?: it| that)?|abort|halt|never\s*mind|shut up|be quiet|quiet|enough|that'?s (?:all|it|enough)|that is all|go to sleep|pause|sleep)(?:[\s,]+(?:please|now|for now|jarvis|thanks|thank you))*[\s.!]*$/i;
+const isStop = (t) => t.length < 60 && STOP_RE.test(t.trim());
 
 let awaitTimer = null;
 // How long JARVIS keeps listening for a follow-up after it finishes talking.
-const followUpMs = () => (settings.converse ? 20000 : 8000);
+const followUpMs = () => 8000;
 function armListening(ms = 8000, withChime = true) {
   if (!ears.supported) { $('#cmdInput').focus(); return; }
   if (!ears.wanted) { ears.start(); app.tempEars = true; }
@@ -589,6 +592,36 @@ function disarm() {
   app.tempEars = false;
   refreshState();
 }
+
+// Active mode: everything the user says is a command, until they say "stop". Then JARVIS pauses and
+// waits for the wake word.
+function activate(withChime = true) {
+  if (!ears.supported) { $('#cmdInput').focus(); return; }
+  if (!ears.wanted) startListening();
+  const was = app.active;
+  app.active = true;
+  clearTimeout(awaitTimer);
+  app.awaiting = false;
+  if (withChime && !was) chime(1046, 0.08);
+  $('#micBtn').setAttribute('aria-pressed', 'true');
+  refreshState();
+}
+function pause() {
+  const was = app.active;
+  app.active = false;
+  disarm();
+  if (!settings.wake) stopListening(); // phones: stop the mic entirely to save battery
+  $('#micBtn').setAttribute('aria-pressed', 'false');
+  if (was) {
+    chime(520, 0.1);
+    const word = (settings.wakeWord || 'jarvis').replace(/^./, (c) => c.toUpperCase());
+    addNote(settings.wake ? `Paused. Say “${word}” when you need me.` : 'Paused. Tap the mic when you need me.');
+  }
+  refreshState();
+}
+const FILLER_RE = /^(?:u+m+|u+h+|h+m+|a+h+|e+r+|m+h*m+)[.!?]*$/i;
+// JARVIS's own voice can reach the microphone while it talks and for a moment after.
+const inEchoWindow = () => app.speaking || Date.now() - (app.spokeUntil || 0) < 1200;
 
 // Echo guard: the microphone can hear JARVIS's own voice. Ignore speech that matches what it said recently.
 const echo = {
@@ -614,7 +647,14 @@ function onFinal(text) {
   if (!t) return;
   $('#interim').textContent = '';
   if (echo.matches(t)) return; // JARVIS hearing itself
-  if (isStop(t) && (app.busy || app.speaking)) { stopAll(); return; }
+
+  // "stop" stops whatever JARVIS is doing and pauses it until the wake word.
+  if (isStop(t)) {
+    stopAll(false);
+    if (settings.stayActive) pause(); else disarm();
+    return;
+  }
+
   const m = t.match(wakeRegex());
   if (m) {
     // "Jarvis, open Notepad" or "Open Notepad, Jarvis": take the words after the wake word, else before it.
@@ -622,28 +662,36 @@ function onFinal(text) {
     const before = t.slice(0, m.index).replace(/[\s,.!?:;-]+$/, '').trim();
     const cmd = after.replace(/[^\p{L}\p{N}]/gu, '').length >= 2 ? after : before;
     if (app.speaking) mouth.cancel();
-    if (isStop(cmd)) { stopAll(); return; }
-    if (cmd.replace(/[^\p{L}\p{N}]/gu, '').length < 2) { armListening(); return; }
-    disarm();
+    if (settings.stayActive) activate(); else disarm();
+    if (cmd.replace(/[^\p{L}\p{N}]/gu, '').length < 2) { if (!settings.stayActive) armListening(); return; }
     submitCommand(cmd);
     return;
   }
-  if (app.awaiting && !app.speaking) {
+
+  if (inEchoWindow()) return; // while JARVIS talks, only "stop" or its name get through
+  if (FILLER_RE.test(t) || t.replace(/[^\p{L}\p{N}]/gu, '').length < 2) return;
+  if (app.active) { submitCommand(t); return; }
+  if (app.awaiting) {
     disarm();
-    if (isStop(t)) return;
     submitCommand(t);
   }
-  // Anything else wasn't addressed to JARVIS (or is JARVIS hearing itself): ignore.
+  // Otherwise JARVIS is paused and this wasn't addressed to it: ignore.
 }
 
 function onInterim(text) {
   const el = $('#interim');
   if (!text) { el.textContent = ''; return; }
-  const addressed = wakeRegex().test(text) && !echo.matches(text);
-  if (addressed && app.speaking) mouth.cancel(); // barge-in
-  if (addressed || (app.awaiting && !app.speaking)) {
+  if (echo.matches(text)) return;
+  const addressed = wakeRegex().test(text);
+  const stopping = isStop(text);
+  if ((addressed || stopping) && app.speaking) mouth.cancel(); // barge-in: "Jarvis…" or "stop" cuts it off
+  if (addressed || stopping || ((app.active || app.awaiting) && !inEchoWindow())) {
     el.textContent = text;
-    if (addressed && !app.awaiting) { app.awaiting = true; clearTimeout(awaitTimer); awaitTimer = setTimeout(disarm, 8000); refreshState(); }
+    if (addressed && !app.active && !app.awaiting) {
+      if (settings.stayActive) activate(false);
+      else { app.awaiting = true; clearTimeout(awaitTimer); awaitTimer = setTimeout(disarm, 8000); }
+      refreshState();
+    }
   }
 }
 
@@ -757,14 +805,14 @@ async function runInBrowser(text) {
   app.brain.run(text, settings.apiKey);
 }
 
-function stopAll() {
+function stopAll(note = true) {
   mouth.cancel();
   disarm();
   if (app.busy) {
     if (app.link.online) app.link.send({ type: 'stop' });
     app.brain?.stop();
     app.busy = false;
-    addNote('Stopped.');
+    if (note) addNote('Stopped.');
   }
   setProgress('');
   refreshState();
@@ -837,7 +885,7 @@ function handleEvent(ev) {
     case 'done':
       mouth.flush();
       app.busy = false;
-      app.followUp = settings.converse || /\?\s*$/.test(app.replyText.trim());
+      app.followUp = !app.active && /\?\s*$/.test(app.replyText.trim());
       if (app.followUp && !app.speaking) { app.followUp = false; armListening(followUpMs(), false); }
       app.replyEl = null;
       setProgress('');
@@ -988,7 +1036,7 @@ function openSettings() {
   form.wake.checked = settings.wake;
   form.wakeWord.value = settings.wakeWord;
   form.speak.checked = settings.speak;
-  form.converse.checked = settings.converse;
+  form.stayActive.checked = settings.stayActive;
   form.agentUrl.disabled = SERVED_BY_AGENT;
   dialog.showModal();
 }
@@ -1009,7 +1057,7 @@ dialog.addEventListener('close', () => {
     wake: form.wake.checked,
     wakeWord: form.wakeWord.value.trim().toLowerCase() || 'jarvis',
     speak: form.speak.checked,
-    converse: form.converse.checked,
+    stayActive: form.stayActive.checked,
   };
   store.save(settings);
   if (!settings.speak) mouth.cancel();
@@ -1027,12 +1075,13 @@ $('#settingsBtn').addEventListener('click', openSettings);
 $('#linkPill').addEventListener('click', openSettings);
 $('#resetBtn').addEventListener('click', resetConversation);
 $('#stopBtn').addEventListener('click', stopAll);
-$('#orb').addEventListener('click', () => { mouth.cancel(); armListening(); });
+$('#orb').addEventListener('click', () => { mouth.cancel(); if (settings.stayActive) activate(); else armListening(); });
 $('#micBtn').addEventListener('click', () => {
   if (!ears.supported) { addNote('Voice input needs Chrome or Edge. You can still type commands.'); return; }
-  settings.wake = !(ears.wanted && settings.wake);
-  store.save(settings);
-  if (settings.wake) startListening(); else stopListening();
+  if (app.active) { stopAll(false); pause(); return; }
+  if (!settings.wake && !IS_MOBILE) { settings.wake = true; store.save(settings); }
+  mouth.cancel();
+  if (settings.stayActive) activate(); else armListening();
 });
 document.querySelectorAll('#speedSeg button').forEach((b) => b.addEventListener('click', () => {
   settings.speed = b.dataset.speed;
@@ -1055,13 +1104,13 @@ document.addEventListener('keydown', (e) => {
   if (dialog.open || !app.booted) return;
   const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
   if (e.key === 'Escape') { stopAll(); return; }
-  if (e.code === 'Space' && !typing && !e.repeat) { e.preventDefault(); mouth.cancel(); armListening(); }
+  if (e.code === 'Space' && !typing && !e.repeat) { e.preventDefault(); mouth.cancel(); if (settings.stayActive) activate(); else armListening(); }
 });
 
 // ------------------------------------------------------------------ boot
 function partOfDay() {
   const h = new Date().getHours();
-  return h < 5 ? 'Good evening' : h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+  return h < 5 ? 'Hey there' : h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
 }
 
 async function boot() {
@@ -1072,17 +1121,19 @@ async function boot() {
   chime(660, 0.12);
   setTimeout(() => chime(990, 0.14), 120);
   if (!ears.supported) addNote('Voice input needs Chrome or Edge. You can still type commands.');
-  else if (settings.wake) startListening();
+  else if (settings.wake) { startListening(); if (settings.stayActive) activate(false); }
   refreshState();
   // Give the agent link a moment before the greeting.
   await new Promise((r) => setTimeout(r, app.link.online ? 0 : 900));
-  let greet = `${partOfDay()}. All systems online.`;
+  let greet = `${partOfDay()}!`;
   if (app.link.online && app.link.info?.needs_key === true) {
     greet += ' One step left: paste your Anthropic API key into the box in the conversation panel.';
     app.announcedLink = true;
-  } else if (app.link.online) { greet += ' Desktop link established.'; app.announcedLink = true; }
-  else if (settings.apiKey) greet += ' Running in browser mode.';
-  else greet += ' The desktop agent isn’t connected yet.';
+  } else if (app.link.online || settings.apiKey) {
+    app.announcedLink = true;
+    if (app.active) greet += ' I’m listening, so just tell me what you need. Say stop whenever you want me to pause.';
+    else greet += ' Tap the mic whenever you want to talk.';
+  } else greet += ' I can’t reach your computer yet. Start JARVIS on your PC.';
   jarvisSay(greet);
 }
 
@@ -1090,6 +1141,8 @@ $('#bootBtn').addEventListener('click', boot);
 document.addEventListener('keydown', (e) => { if (!app.booted && (e.key === 'Enter' || e.code === 'Space')) { e.preventDefault(); boot(); } });
 
 app.link = new AgentLink(handleEvent, onLinkStatus);
+// Test hook: lets automated checks feed simulated speech into JARVIS.
+window.jarvisDebug = { app, onFinal, onInterim, mouth, settings, ears, mic };
 app.link.connect();
 if (!settings.token) onLinkStatus('unpaired');
 refreshState();

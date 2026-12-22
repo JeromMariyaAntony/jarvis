@@ -20,12 +20,12 @@ out loud. It works like ChatGPT's *Skydive* and runs on your own Windows PC, pow
 
 | | |
 |---|---|
-| **Hands-free** | Starts when you sign in to Windows, comes back after the laptop wakes up, and listens for the wake word. No clicks needed. |
+| **Hands-free** | Starts when you sign in to Windows, comes back after the laptop wakes up, and is listening right away. No clicks needed. |
 | **Sees and acts in real time** | Every command carries a live screenshot. JARVIS drives the mouse and keyboard with Claude's computer-use toolset, and the HUD shows what it sees and each action as it happens. |
 | **Fast paths** | Launches apps, opens sites and runs PowerShell directly instead of clicking around, so common requests finish in seconds. |
 | **Claude Code jobs** | Coding and project work (apps, websites, scripts, bug fixes, refactors) goes to Claude Code running headless in the background. JARVIS stays free and announces the result when it's done. |
 | **Web knowledge** | Web search and page reading for news, weather, prices and scores. |
-| **Talks like Claude** | Warm, natural replies in a neural voice (Edge's "Natural" voices on Windows). Conversation mode keeps listening after each reply, so you only say "Jarvis" once. Interrupt with "Jarvis…" or "stop" at any time. |
+| **Talks like Claude** | Warm, natural replies in a neural voice (Edge's "Natural" voices on Windows). It stays active: everything you say is a command, with no wake word needed, until you say "stop". Then it pauses until you say "Jarvis" again. Say "stop" or "Jarvis…" to cut it off mid-sentence. |
 | **Phone** | Use JARVIS on your phone, either on its own (browser mode) or as a remote control for your laptop through a secure tunnel. |
 
 ## How it works
