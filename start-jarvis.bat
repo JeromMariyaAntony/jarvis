@@ -22,9 +22,7 @@ if not exist ".venv\Scripts\python.exe" (
 if not exist ".env" (
   copy ".env.example" ".env" >nul
   echo.
-  echo  Paste your Anthropic API key after ANTHROPIC_API_KEY= in the Notepad window,
-  echo  then save and close Notepad to continue.
-  start /wait notepad ".env"
+  echo  When the JARVIS window opens, paste your Anthropic API key into the box it shows.
 )
 
 ".venv\Scripts\python.exe" jarvis_agent.py

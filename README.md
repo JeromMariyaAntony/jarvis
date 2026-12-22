@@ -54,13 +54,14 @@ flowchart LR
 ## Quick start (Windows)
 
 1. **Install Python 3.10+** from [python.org](https://www.python.org/downloads/) and tick "Add to PATH". Microsoft Edge or Google Chrome is needed for voice.
-2. **Get an Anthropic API key** at [platform.claude.com](https://platform.claude.com) → API keys. (Or sign in with the Anthropic CLI: `ant auth login`.)
+2. **Get an Anthropic API key** at [platform.claude.com → API keys](https://platform.claude.com/settings/keys). It needs a Claude Console account with credits, which is separate from a claude.ai subscription. (Or sign in with the Anthropic CLI instead: `ant auth login`.)
 3. **Get the code:**
    ```bash
    git clone https://github.com/JeromMariyaAntony/jarvis.git
    ```
-4. **Double-click `start-jarvis.bat`.** The first run installs everything and opens `agent\.env` in Notepad. Paste your key after `ANTHROPIC_API_KEY=`, save and close Notepad.
-5. The JARVIS window opens. **Allow the microphone** when asked, then say **"Hey Jarvis, what can you do?"**
+4. **Double-click `start-jarvis.bat`.** The first run installs everything, then the JARVIS window opens.
+5. **Paste your key** into the box in the conversation panel and click **Connect**. JARVIS checks it with Anthropic and saves it to `agent\.env` on your PC, with no restart needed.
+6. **Allow the microphone** when asked, then say **"Hey Jarvis, what can you do?"**
 
 ### Make it fully hands-free
 
@@ -107,7 +108,7 @@ JARVIS operates your real computer with your permissions. Built-in guardrails:
 
 | Setting | Default | What it does |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | — | Your API key (required unless you use `ant auth login`). |
+| `ANTHROPIC_API_KEY` | — | Your API key. The JARVIS window fills this in when you paste a key; you can also edit it here. |
 | `JARVIS_LOCATION` | — | Your city, for weather and local answers. |
 | `JARVIS_SPEED` | `balanced` | `quick` (low effort), `balanced` (medium), `turbo` (fast mode: quicker, 2× token price). Also switchable in the UI. |
 | `JARVIS_OPEN_UI` | `local` | Window opened at start: `local`, `online` or `none`. |
