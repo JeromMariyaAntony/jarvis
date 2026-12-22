@@ -23,6 +23,7 @@ from typing import Awaitable, Callable
 
 import computer
 import jobs
+import overlay
 
 log = logging.getLogger("jarvis.cc")
 
@@ -42,6 +43,18 @@ def _python_exe() -> Path:
 
 
 SCREEN = f'"{_python_exe().as_posix()}" "{(AGENT_DIR / "screen.py").as_posix()}"'
+SCREEN_TOOLS = "mcp__jarvis"  # look / act / windows, from screen_mcp.py
+PASS_ENV = ("JARVIS_OVERLAY", "JARVIS_OVERLAY_PORT", "JARVIS_CURSOR_GLIDE", "JARVIS_SCREENSHOT_MAX_EDGE",
+            "JARVIS_SCREENSHOT_QUALITY")
+
+
+def mcp_config() -> str:
+    """Claude Code config that starts JARVIS's screen tools (screen_mcp.py) with the session."""
+    env = {k: os.environ[k] for k in PASS_ENV if os.environ.get(k)}
+    env["PYTHONIOENCODING"] = "utf-8"
+    server = {"type": "stdio", "command": str(_python_exe()), "args": [str(AGENT_DIR / "screen_mcp.py")], "env": env,
+              "alwaysLoad": True}  # needed on almost every turn: never defer behind tool search
+    return json.dumps({"mcpServers": {"jarvis": server}})
 
 
 def system_prompt(location: str) -> str:
@@ -78,22 +91,22 @@ happened that you didn't see. If something didn't work, try another way. To read
 table), zoom into that area.
 - Do what was asked, without extras they didn't ask for (don't close, tidy or change other things).
 - If the user interrupts you, their new message is what matters now: change course right away.
-- Open apps, files, folders, sites and settings with `{SCREEN} open TARGET`: it launches and brings the new window to the \
-front in one step, so you don't need to check that it opened. Examples of TARGET: notepad, calc, spotify:, \
-ms-settings:bluetooth, "https://www.youtube.com/results?search_query=lofi+beats", a file or folder path.
-- To operate the screen, use the screen helper with the Bash tool (in PowerShell, put `& ` in front). Chain several steps in \
-one command when you can predict them:
-    {SCREEN} shot          saves the screen ({mw}x{mh}) to {SHOT_FILE.as_posix()}; Read that file to look at it
-    {SCREEN} zoom X1 Y1 X2 Y2    close-up of a region, for small text
-    {SCREEN} click X Y     (also double, triple, right, move)    {SCREEN} drag X1 Y1 X2 Y2
-    {SCREEN} scroll X Y down 5    {SCREEN} type "text"    {SCREEN} key ctrl+l    {SCREEN} key enter    {SCREEN} wait 2
-    {SCREEN} open TARGET   launch something and bring its window to the front
-    {SCREEN} windows       list open window titles
-    {SCREEN} focus "title"    bring that window to the front
-  Coordinates are pixels in the {mw}x{mh} screenshot. Windows opens apps you start behind other windows: after opening an app, \
-run focus with its window title before you click or type in it. Ignore the JARVIS window itself.
-- Give every Bash command a short description of what you're doing in plain words, like "Clicking Compose" or \
-"Searching for flights to Goa": the user sees it on screen as a caption.
+- Your screen tools: `look` shows the screen ({mw}x{mh}; give a region to read small text up close), and `act` runs a \
+list of steps (click, double, right, move, drag, scroll, type, key, wait, open, focus) and then returns a fresh \
+screenshot, so you see the result without a separate look. Plan the whole sequence you can predict and send it as one \
+`act` call (for example: click the search box, type the query, press Enter), and give it a short label in plain words \
+("Searching YouTube for lofi beats"), which the user sees as a caption. Coordinates are pixels in the screenshot.
+- Fastest routes first: `open` launches apps, files, folders, sites and settings and brings the window to the front in one \
+step (notepad, calc, spotify:, ms-settings:bluetooth, "https://www.youtube.com/results?search_query=lofi+beats"); go \
+straight to a URL instead of clicking through menus; use keyboard shortcuts (ctrl+l for the address bar, ctrl+t new tab, \
+alt+tab, win to search). Ignore the JARVIS window itself.
+- If you have tools for the user's email, calendar or other accounts (like Gmail or Google Calendar), use them for questions \
+such as "what's on my calendar today" or "any new emails": they're much faster and more accurate than the screen. Open \
+things on screen when the user asks to see or open them.
+- If the screen tools are missing, use the screen helper through Bash instead: {SCREEN} shot | zoom X1 Y1 X2 Y2 | \
+click X Y | type "text" | key ctrl+l | scroll X Y down 5 | open TARGET | focus "title" (screenshots are saved to \
+{SHOT_FILE.as_posix()}; Read that file to see them). Give every Bash command a short description in plain words; it's \
+shown as a caption.
 - For coding, building or fixing projects, do the work directly (new projects go in {jobs.WORKSPACE.as_posix()}), then say in \
 a sentence or two what you made and where.
 
@@ -139,6 +152,21 @@ def _kill_tree(proc: asyncio.subprocess.Process) -> None:
 
 def _label(name: str, inp: dict) -> tuple[str, dict]:
     """A short timeline label for a Claude Code tool call, plus marker coordinates for screen clicks."""
+    if name.startswith(SCREEN_TOOLS + "__"):
+        tool = name.rsplit("__", 1)[-1]
+        if tool == "look":
+            return ("Looking closely" if inp.get("region") else "Looking at the screen"), {}
+        if tool == "windows":
+            return "Checking open windows", {}
+        steps = inp.get("steps") if isinstance(inp.get("steps"), list) else []
+        points = [v for st in steps if isinstance(st, dict) for k, v in st.items()
+                  if k in ("click", "double", "triple", "right", "move") and isinstance(v, list) and len(v) >= 2]
+        marker = {"coordinate": [int(points[-1][0]), int(points[-1][1])]} if points else {}
+        label = str(inp.get("label") or "").strip()
+        if not label:
+            names = [k for st in steps if isinstance(st, dict) for k in st if k != "repeat"]
+            label = "Working the screen: " + ", ".join(names[:5]) if names else "Working the screen"
+        return (label[:70] + "…" if len(label) > 70 else label), marker
     if name in ("Bash", "PowerShell"):
         cmd = str(inp.get("command", ""))
         clicks = re.findall(r"\b(?:click|double|triple|right|move)\s+(\d+)\s+(\d+)", cmd) if "screen.py" in cmd or "$S" in cmd else []
@@ -203,6 +231,8 @@ class ClaudeCodeBrain:
         if self.proc is not None and self.proc.returncode is None:
             return self.proc
         args = [jobs.CLAUDE_BIN, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                "--include-partial-messages",  # stream the reply, so speech starts with the first sentence
+                "--mcp-config", mcp_config(), "--allowedTools", SCREEN_TOOLS,
                 "--permission-mode", jobs.PERMISSION_MODE, "--effort", self.effort,
                 "--append-system-prompt", self.prompt, "--add-dir", str(SHOT_FILE.parent)]
         if MODEL:
@@ -257,7 +287,9 @@ class ClaudeCodeBrain:
             await proc.wait()
             raise ClaudeCodeError(friendly("\n".join(self._stderr) or "Claude Code closed unexpectedly"))
 
-        pending_text = ""  # text of an assistant message with no tool call yet: maybe the final reply
+        streamed = False  # reply text already sent to the UI as it was written
+        segment = ""  # text written since the last tool call
+        gap = False  # a tool ran since the last text: start new text with a space
         screen_calls: set[str] = set()
         while True:
             raw = await proc.stdout.readline()
@@ -273,32 +305,45 @@ class ClaudeCodeBrain:
             except ValueError:
                 continue
             kind = ev.get("type")
-            if kind == "system" and ev.get("session_id"):
+            if kind == "stream_event":
+                delta = (ev.get("event") or {}).get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    text = delta["text"]
+                    if gap and streamed:
+                        text = " " + text.lstrip()
+                    gap = False
+                    streamed = True
+                    segment += text
+                    await self.broadcast({"type": "delta", "text": text})
+            elif kind == "system" and ev.get("session_id"):
                 self.session_id = ev["session_id"]
             elif kind == "assistant":
                 blocks = (ev.get("message") or {}).get("content") or []
-                texts = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
                 tools = [b for b in blocks if b.get("type") == "tool_use"]
-                if pending_text and (tools or texts):
-                    await self.broadcast({"type": "say", "text": pending_text})
-                    pending_text = ""
-                if tools:
+                if not streamed:  # partial messages unavailable: fall back to whole messages
+                    texts = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
                     if texts:
-                        await self.broadcast({"type": "say", "text": texts})
+                        segment += (" " if segment else "") + texts
+                if tools:
+                    if segment.strip():
+                        if not streamed:
+                            await self.broadcast({"type": "say", "text": segment.strip()})
+                        overlay.notify("caption", text=segment.strip(), kind="say")  # live subtitle
+                    segment, gap = "", True
                     for b in tools:
                         inp = b.get("input") or {}
-                        label, marker = _label(b.get("name", ""), inp)
-                        if "screen.py" in str(inp.get("command", "")):
+                        name = str(b.get("name", ""))
+                        label, marker = _label(name, inp)
+                        if name.startswith(SCREEN_TOOLS + "__") or "screen.py" in str(inp.get("command", "")):
                             screen_calls.add(b.get("id", ""))
                         await self.broadcast({"type": "status", "state": "acting"})
-                        await self.broadcast({"type": "action", "tool": b.get("name"), "label": label, "input": marker})
-                elif texts:
-                    pending_text = texts
+                        await self.broadcast({"type": "action", "tool": name, "label": label, "input": marker})
             elif kind == "user":
                 blocks = (ev.get("message") or {}).get("content") or []
-                if isinstance(blocks, list) and any(
-                        b.get("type") == "tool_result" and b.get("tool_use_id") in screen_calls for b in blocks):
-                    await self._send_screen()
+                if isinstance(blocks, list):
+                    for b in blocks:
+                        if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") in screen_calls:
+                            await self._send_screen(b.get("content"))
                 await self.broadcast({"type": "status", "state": "thinking"})
             elif kind == "result":
                 if ev.get("session_id"):
@@ -307,15 +352,24 @@ class ClaudeCodeBrain:
                 if ev.get("is_error") or ev.get("subtype", "success") != "success":
                     raise ClaudeCodeError(friendly(text or str(ev.get("subtype", "error"))))
                 log.info("Claude Code replied in %.1fs (%s turns)", (ev.get("duration_ms") or 0) / 1000, ev.get("num_turns"))
-                await self.broadcast({"type": "delta", "text": text or pending_text or "Done."})
+                if not streamed:
+                    await self.broadcast({"type": "delta", "text": text or segment.strip() or "Done."})
                 return
 
-    async def _send_screen(self) -> None:
+    async def _send_screen(self, content=None) -> None:
+        """Show the screenshot a screen tool just took in the JARVIS window's Vision panel."""
+        w, h = computer.model_size()
+        if isinstance(content, list):  # screen tools return the image inline
+            for c in content:
+                src = (c.get("source") or {}) if isinstance(c, dict) else {}
+                if src.get("data") and c.get("type") == "image":
+                    await self.broadcast({"type": "screen", "w": w, "h": h,
+                                          "image": f"data:{src.get('media_type', 'image/jpeg')};base64,{src['data']}"})
+                    return
         try:
             data = await asyncio.to_thread(SHOT_FILE.read_bytes)
         except OSError:
             return
-        w, h = computer.model_size()
         await self.broadcast({"type": "screen", "image": "data:image/jpeg;base64," + base64.b64encode(data).decode(),
                               "w": w, "h": h})
 

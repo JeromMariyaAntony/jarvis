@@ -41,6 +41,7 @@ import jobs  # noqa: E402
 import overlay  # noqa: E402
 import pc_tools  # noqa: E402
 import remote  # noqa: E402
+import wake  # noqa: E402
 
 
 def env_bool(name: str, default: bool) -> bool:
@@ -282,6 +283,7 @@ class Jarvis:
         self.messages: list = []
         self.task: asyncio.Task | None = None
         self.reply_text = ""  # the reply so far, for overlay subtitles
+        self.local_clients: set = set()  # JARVIS windows on this computer (not phones through the tunnel)
         self.speed = DEFAULT_SPEED
         self.last_activity = time.monotonic()
         self.tunnel: remote.Tunnel | None = None
@@ -316,8 +318,10 @@ class Jarvis:
         kind = event.get("type")
         if kind == "status":
             overlay.notify("state", state=event.get("state"))
-        elif kind == "action" and event.get("label"):
-            overlay.notify("caption", text=event["label"], kind="action")
+        elif kind == "action":
+            self.reply_text = ""  # text before an action was already shown as a live subtitle
+            if event.get("label"):
+                overlay.notify("caption", text=event["label"], kind="action")
         elif kind == "say" and event.get("text"):
             overlay.notify("caption", text=event["text"], kind="say")
         elif kind == "delta":
@@ -723,6 +727,8 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 if kind == "hello" and secrets.compare_digest(str(data.get("token", "")), TOKEN):
                     authed = True
                     jarvis.clients.add(ws)
+                    if request.host.split(":")[0] in ("127.0.0.1", "localhost", "[::1]"):
+                        jarvis.local_clients.add(ws)
                     await ws.send_json(jarvis.ready_event())
                     log.info("UI connected (%s)", origin or "local client")
                     for job in jarvis.jobs.take_unreported():  # finished while nobody was listening
@@ -755,6 +761,7 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 await ws.send_json({"type": "pong"})
     finally:
         jarvis.clients.discard(ws)
+        jarvis.local_clients.discard(ws)
     return ws
 
 
@@ -841,6 +848,9 @@ async def on_startup(_: web.Application) -> None:
     if OPEN_UI != "none":
         open_ui()
     asyncio.create_task(watch_for_wake())
+    if wake.ENABLED:
+        jarvis.wake = wake.WakeListener(lambda: bool(jarvis.local_clients), open_ui)
+        asyncio.create_task(jarvis.wake.run())
     jarvis.overlay_proc = overlay.launch()
     if jarvis.overlay_proc:
         log.info("On-screen overlay on (set JARVIS_OVERLAY=false to turn it off).")
@@ -850,6 +860,8 @@ async def on_startup(_: web.Application) -> None:
 
 async def on_cleanup(_: web.Application) -> None:
     jarvis.cc.close()
+    if getattr(jarvis, "wake", None):
+        jarvis.wake.stop()
     proc = getattr(jarvis, "overlay_proc", None)
     if proc and proc.poll() is None:
         overlay.notify("quit")

@@ -41,7 +41,7 @@ pyautogui.PAUSE = 0.02
 pyautogui.MINIMUM_SLEEP = 0.01  # smoother glides (default is 20 steps a second)
 
 # The pointer glides to its target so the user can follow it; this is the longest glide in seconds (0 = jump).
-GLIDE = max(0.0, float(os.getenv("JARVIS_CURSOR_GLIDE", "0.4")))
+GLIDE = max(0.0, float(os.getenv("JARVIS_CURSOR_GLIDE", "0.3")))
 
 MAX_LONG_EDGE = int(os.getenv("JARVIS_SCREENSHOT_MAX_EDGE", "1366"))
 JPEG_QUALITY = int(os.getenv("JARVIS_SCREENSHOT_QUALITY", "82"))
