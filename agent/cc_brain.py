@@ -44,6 +44,7 @@ def _python_exe() -> Path:
 
 SCREEN = f'"{_python_exe().as_posix()}" "{(AGENT_DIR / "screen.py").as_posix()}"'
 SCREEN_TOOLS = "mcp__jarvis"  # look / act / windows, from screen_mcp.py
+ECHO = "[echo]"  # Claude's reply when a "request" was really JARVIS's own voice
 PASS_ENV = ("JARVIS_OVERLAY", "JARVIS_OVERLAY_PORT", "JARVIS_CURSOR_GLIDE", "JARVIS_SCREENSHOT_MAX_EDGE",
             "JARVIS_SCREENSHOT_QUALITY")
 
@@ -75,6 +76,11 @@ for detail. You can ask a follow-up question or share an opinion; the user can r
 units the way a person would.
 - Don't narrate your steps. Before something that takes more than a few seconds, you may say one short heads-up \
 ("On it, give me a sec.").
+- You hear the user through speech recognition. It mishears words (especially names, email addresses and technical \
+terms), drops words, and sometimes cuts a sentence short. Work out what they most likely meant from the context and the \
+conversation, and act on that; only ask when you really can't tell, and then ask one short question.
+- If a message is just a piece of what you said a moment ago (the microphone picked up your own voice), reply with \
+exactly [echo] and nothing else; it won't be shown or spoken.
 - If a request is ambiguous in a way that matters, ask instead of guessing.
 - Never say the word "Jarvis" yourself: hearing it would wake you up again.
 
@@ -288,6 +294,7 @@ class ClaudeCodeBrain:
             raise ClaudeCodeError(friendly("\n".join(self._stderr) or "Claude Code closed unexpectedly"))
 
         streamed = False  # reply text already sent to the UI as it was written
+        holding, held = True, ""  # hold the first words until it's clear the reply isn't [echo]
         segment = ""  # text written since the last tool call
         gap = False  # a tool ran since the last text: start new text with a space
         screen_calls: set[str] = set()
@@ -309,6 +316,14 @@ class ClaudeCodeBrain:
                 delta = (ev.get("event") or {}).get("delta") or {}
                 if delta.get("type") == "text_delta" and delta.get("text"):
                     text = delta["text"]
+                    if holding:
+                        held += text
+                        start = held.strip()
+                        if not start or (ECHO.startswith(start) and start != ECHO):
+                            continue  # could still be [echo]
+                        if start == ECHO:
+                            continue
+                        holding, text = False, held
                     if gap and streamed:
                         text = " " + text.lstrip()
                     gap = False
@@ -352,6 +367,13 @@ class ClaudeCodeBrain:
                 if ev.get("is_error") or ev.get("subtype", "success") != "success":
                     raise ClaudeCodeError(friendly(text or str(ev.get("subtype", "error"))))
                 log.info("Claude Code replied in %.1fs (%s turns)", (ev.get("duration_ms") or 0) / 1000, ev.get("num_turns"))
+                if (held.strip() if holding else text) == ECHO or text == ECHO:
+                    log.info("Ignored JARVIS's own voice picked up by the microphone.")
+                    await self.broadcast({"type": "ignored"})
+                    return
+                if holding and held.strip():  # a reply shorter than the hold: send it now
+                    await self.broadcast({"type": "delta", "text": held})
+                    streamed = True
                 if not streamed:
                     await self.broadcast({"type": "delta", "text": text or segment.strip() or "Done."})
                 return
