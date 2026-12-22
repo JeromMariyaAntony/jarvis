@@ -8,6 +8,7 @@ agent/.env
 agent/.env.saving
 agent/.jarvis_token
 agent/.tunnel_pid
+agent/.screens/
 agent/jarvis.log*
 
 # OS / editor

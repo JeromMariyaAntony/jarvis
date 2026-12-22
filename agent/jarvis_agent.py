@@ -35,6 +35,7 @@ import anthropic  # noqa: E402
 import pyautogui  # noqa: E402
 from aiohttp import WSMsgType, web  # noqa: E402
 
+import cc_brain  # noqa: E402
 import computer  # noqa: E402
 import jobs  # noqa: E402
 import pc_tools  # noqa: E402
@@ -71,6 +72,8 @@ SPEED_MODES = {
     "turbo": {"effort": "low", "fast": True},  # fast mode: quicker output, 2x token price
 }
 DEFAULT_SPEED = os.getenv("JARVIS_SPEED", "balanced").strip().lower()
+# Which brain runs commands: auto (the API when credentials exist, else Claude Code) | api | claude_code
+BRAIN = os.getenv("JARVIS_BRAIN", "auto").strip().lower()
 if DEFAULT_SPEED not in SPEED_MODES:
     DEFAULT_SPEED = "balanced"
 
@@ -123,6 +126,7 @@ def build_system_prompt(claude_code: bool) -> str:
 
 # How you talk
 - Reply in one or two short, natural spoken sentences. No markdown, lists, headings, code blocks, emoji or URLs in replies: they get read aloud.
+- Never say the word "Jarvis" in a reply: hearing it would wake you again.
 - Sound like a calm, capable, slightly witty assistant. Lead with the answer or the outcome.
 - For a task that will take more than a few seconds, call `say` once at the start with a short heads-up ("On it, opening Spotify."), then work quietly and finish with one sentence saying what you did or found.
 - If a request is ambiguous in a way that matters, ask one short question instead of guessing. Plain questions and chit-chat need no tools; just answer.
@@ -188,11 +192,26 @@ KEY_RE = re.compile(r"sk-ant-[A-Za-z0-9_-]{20,400}")
 NEED_KEY_MESSAGE = "I'm not connected to Claude yet. Paste your Anthropic API key into the box in my window."
 
 
+def anthropic_config_dir() -> Path:
+    """Where `ant auth login` keeps its sign-in (same rule as the Anthropic SDK)."""
+    if os.getenv("ANTHROPIC_CONFIG_DIR"):
+        return Path(os.environ["ANTHROPIC_CONFIG_DIR"])
+    if sys.platform == "win32":
+        return Path(os.getenv("APPDATA") or Path.home() / "AppData" / "Roaming") / "Anthropic"
+    return Path.home() / ".config" / "anthropic"
+
+
 def has_credentials() -> bool:
     """True if the SDK has something to authenticate with: an env var or an `ant auth login` profile."""
-    if os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_PROFILE"):
+    if os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN"):
         return True
-    return (Path.home() / ".config" / "anthropic" / "credentials").is_dir()
+    cfg = anthropic_config_dir()
+    try:
+        pointer = (cfg / "active_config").read_text(encoding="utf-8").strip()
+    except OSError:
+        pointer = ""
+    profile = os.getenv("ANTHROPIC_PROFILE") or pointer or "default"
+    return (cfg / "credentials" / f"{profile}.json").is_file()
 
 
 def save_api_key(key: str) -> None:
@@ -263,6 +282,15 @@ class Jarvis:
         self.tunnel: remote.Tunnel | None = None
         # Optional API features; each is switched off automatically if the API rejects it.
         self.features = {"updates": True, "fallbacks": True, "context_editing": True, "fast": True}
+        self.cc = cc_brain.ClaudeCodeBrain(self.broadcast, LOCATION)
+
+    def brain(self) -> str | None:
+        """'api' (Claude API, fastest), 'claude_code' (the user's Claude login via Claude Code) or None."""
+        if BRAIN in ("auto", "api") and has_credentials():
+            return "api"
+        if BRAIN in ("auto", "claude_code") and self.cc.available:
+            return "claude_code"
+        return None
 
     # ---- plumbing -----------------------------------------------------------
     def _client(self) -> anthropic.AsyncAnthropic:
@@ -289,7 +317,7 @@ class Jarvis:
             "screen": {"w": mw, "h": mh}, "os": platform.system(), "busy": self.busy,
             "shell": pc_tools.ALLOW_SHELL, "claude_code": self.jobs.available,
             "phone_link": phone, "phone_qr": remote.qr_svg_data_uri(phone) if phone else None,
-            "credentials": has_credentials(),
+            "credentials": has_credentials(), "brain": self.brain(), "needs_key": self.brain() is None,
         }
 
     async def _on_job_finished(self, job: jobs.Job) -> None:
@@ -337,19 +365,48 @@ class Jarvis:
         if old is not None:
             await old.close()
         log.info("API key verified and saved to agent/.env.")
-        return result(True, "Key accepted. All systems online. Say Jarvis and tell me what you need.")
+        return result(True, "Key accepted. All systems online. Just call my name and tell me what you need.")
 
     async def submit(self, text: str) -> None:
         await self.stop(announce=False)  # a new command interrupts the running one
-        if not has_credentials():
+        brain = self.brain()
+        if brain is None:
             await self.broadcast({"type": "error", "message": NEED_KEY_MESSAGE, "need_key": True})
             await self.broadcast({"type": "done"})
             return
-        if self.messages and IDLE_RESET_MINUTES > 0 and time.monotonic() - self.last_activity > IDLE_RESET_MINUTES * 60:
+        if IDLE_RESET_MINUTES > 0 and time.monotonic() - self.last_activity > IDLE_RESET_MINUTES * 60:
+            if self.messages or self.cc.session_id:
+                log.info("Idle for a while; starting a fresh conversation.")
             self.messages = []
-            log.info("Idle for a while; starting a fresh conversation.")
+            self.cc.reset()
         self.last_activity = time.monotonic()
-        self.task = asyncio.create_task(self._run(text))
+        self.task = asyncio.create_task(self._run(text) if brain == "api" else self._run_cc(text))
+
+    async def _run_cc(self, text: str) -> None:
+        """Run a command through Claude Code on the user's Claude login."""
+        log.info("> %s  [claude code]", text)
+        await self.broadcast({"type": "status", "state": "thinking"})
+        try:
+            saved = False
+            if AUTO_SCREENSHOT:
+                try:
+                    shot = await asyncio.to_thread(cc_brain.capture)
+                    await self.broadcast(screen_event(shot))
+                    saved = True
+                except Exception as e:
+                    log.warning("Auto screenshot failed: %s", e)
+            await self.cc.run(f"[{now_str()}] {text}", saved)
+        except asyncio.CancelledError:
+            await self.broadcast({"type": "status", "state": "idle"})
+            raise
+        except cc_brain.ClaudeCodeError as e:
+            log.warning("Claude Code task failed: %s", e)
+            await self.broadcast({"type": "error", "message": str(e)})
+        except Exception as e:
+            log.exception("Claude Code task failed")
+            await self.broadcast({"type": "error", "message": f"Something went wrong: {str(e)[:200]}"})
+        self.last_activity = time.monotonic()
+        await self.broadcast({"type": "done"})
 
     async def stop(self, announce: bool = True) -> None:
         task = self.task
@@ -365,6 +422,7 @@ class Jarvis:
     async def reset(self) -> None:
         await self.stop(announce=False)
         self.messages = []
+        self.cc.reset()
         await self.broadcast({"type": "reset"})
 
     async def set_speed(self, speed) -> None:
@@ -786,6 +844,7 @@ def main() -> None:
     sw, sh = computer.screen_size()
     mw, mh = computer.model_size()
     has_key = has_credentials()
+    brain = jarvis.brain()
     print(
         "\n  J.A.R.V.I.S. desktop agent\n"
         f"  model {MODEL} · speed {DEFAULT_SPEED} · screen {sw}x{sh} -> {mw}x{mh}"
@@ -796,7 +855,11 @@ def main() -> None:
         "  Say \"Jarvis\" or \"Hey Jarvis\" and then your request.\n"
         "  Emergency stop: say \"stop\", press Esc in the JARVIS window, or slam the mouse into a screen corner.\n"
     )
-    if not has_key:
+    if brain == "claude_code":
+        log.info("Brain: Claude Code on your Claude login (no API key needed). Add an API key for faster replies.")
+    elif brain == "api":
+        log.info("Brain: Claude API (%s).", MODEL)
+    elif not has_key:
         log.warning("No Anthropic credentials yet: paste an API key into the JARVIS window (it is saved to agent/.env).")
     app = web.Application()
     app.router.add_get("/ws", ws_handler)

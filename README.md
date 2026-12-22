@@ -54,13 +54,15 @@ flowchart LR
 ## Quick start (Windows)
 
 1. **Install Python 3.10+** from [python.org](https://www.python.org/downloads/) and tick "Add to PATH". Microsoft Edge or Google Chrome is needed for voice.
-2. **Get an Anthropic API key** at [platform.claude.com → API keys](https://platform.claude.com/settings/keys). It needs a Claude Console account with credits, which is separate from a claude.ai subscription. (Or sign in with the Anthropic CLI instead: `ant auth login`.)
+2. **Choose how JARVIS thinks:**
+   - **No API key (Claude Code mode):** if the [Claude Code CLI](https://code.claude.com) is installed and signed in, JARVIS uses it automatically. There's no extra cost; usage counts toward your Claude plan. See [Claude Code mode](#claude-code-mode-no-api-key).
+   - **Fastest (Claude API):** get an API key at [platform.claude.com → API keys](https://platform.claude.com/settings/keys). This needs a Claude Console account with credits, which is separate from a claude.ai subscription.
 3. **Get the code:**
    ```bash
    git clone https://github.com/JeromMariyaAntony/jarvis.git
    ```
 4. **Double-click `start-jarvis.bat`.** The first run installs everything, then the JARVIS window opens.
-5. **Paste your key** into the box in the conversation panel and click **Connect**. JARVIS checks it with Anthropic and saves it to `agent\.env` on your PC, with no restart needed.
+5. **API key only:** paste it into the box in the conversation panel and click **Connect**. JARVIS checks it with Anthropic and saves it to `agent\.env` on your PC, with no restart needed. (The box only appears when neither Claude Code nor a key is available.)
 6. **Allow the microphone** when asked, then say **"Hey Jarvis, what can you do?"**
 
 ### Make it fully hands-free
@@ -69,6 +71,15 @@ Double-click **`install-autostart.bat`**. From then on JARVIS starts silently wh
 
 - `stop-jarvis.bat` stops it.
 - `uninstall-autostart.bat` removes the auto-start.
+
+## Claude Code mode (no API key)
+
+Without an API key, JARVIS runs each command through Claude Code (`claude -p`) on the login Claude Code already uses. Usage counts toward your Claude plan's limits, with no API billing.
+
+- **Capabilities:** it can do everything Claude Code can: PowerShell, files, coding and web search. It sees and operates the screen through `agent/screen.py` (screenshot, click, type, scroll, focus a window), so the Vision panel and action timeline still work.
+- **Speed:** quick questions take 2–4 seconds and on-screen tasks around 30 seconds. The API mode is faster for long multi-step clicking.
+- **Memory:** the conversation continues across commands and starts fresh after 30 idle minutes, or when you press reset.
+- **Switching:** add an API key at any time and JARVIS switches to the API automatically. Set `JARVIS_BRAIN` to force one mode.
 
 ## On your phone
 
@@ -118,10 +129,12 @@ JARVIS operates your real computer with your permissions. Built-in guardrails:
 | `JARVIS_AUTO_SCREENSHOT` | `true` | Attach a screenshot to every command. |
 | `JARVIS_WORKSPACE` | `~/JarvisProjects` | Where Claude Code jobs create new projects. |
 | `JARVIS_CLAUDE_CODE_PERMISSION_MODE` | `auto` | `auto`, `acceptEdits` or `bypassPermissions`. |
-| `JARVIS_MODEL` | `claude-opus-5-5` | Claude model. |
+| `JARVIS_BRAIN` | `auto` | `auto` (the API when a key or sign-in exists, otherwise Claude Code), `api` or `claude_code`. |
+| `JARVIS_MODEL` | `claude-opus-5-5` | Claude model for the API mode. |
+| `JARVIS_CC_MODEL` | — | Model for Claude Code mode (empty: Claude Code's default for your plan). |
 | `JARVIS_PORT` | `8765` | Local port. |
 
-**Cost:** JARVIS uses Claude Opus 5.5 ($4 input / $20 output per million tokens; cached input is much cheaper). Each screenshot is about 1,400 input tokens, so a simple command costs a cent or two and a long multi-step task more. Turbo mode doubles the token price. Claude Code jobs bill to your Claude Code plan.
+**Cost:** JARVIS uses Claude Opus 5.5 ($4 input / $20 output per million tokens; cached input is much cheaper). Each screenshot is about 1,400 input tokens, so a simple command costs a cent or two and a long multi-step task more. Turbo mode doubles the token price. Claude Code mode and Claude Code jobs use your Claude plan instead, with no API charges.
 
 ## Troubleshooting
 
@@ -140,6 +153,8 @@ agent/            Python desktop agent
   pc_tools.py       open apps / URLs, PowerShell
   jobs.py           background Claude Code jobs
   remote.py         optional phone tunnel + QR code
+  cc_brain.py       Claude Code mode (no API key)
+  screen.py         screen helper used in Claude Code mode
 web/              Static HUD (GitHub Pages + served locally)
   index.html, styles.css, app.js   voice, orb, live vision, agent link
   brain-browser.js                 browser mode (no agent)

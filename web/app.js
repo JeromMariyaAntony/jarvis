@@ -282,6 +282,7 @@ class Mouth {
     const text = this.q.shift();
     const gen = this.gen;
     const u = new SpeechSynthesisUtterance(text);
+    echo.add(text);
     const voice = pickVoice(speechSynthesis.getVoices());
     if (voice) { u.voice = voice; u.lang = voice.lang; }
     u.rate = Number(settings.rate) || 1.05;
@@ -563,10 +564,30 @@ function disarm() {
   refreshState();
 }
 
+// Echo guard: the microphone can hear JARVIS's own voice. Ignore speech that matches what it said recently.
+const echo = {
+  items: [],
+  norm: (s) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim(),
+  add(text) {
+    const n = this.norm(text);
+    const now = Date.now();
+    this.items = this.items.filter((i) => now - i.t < 20000);
+    if (n) this.items.push({ n, joined: n.replace(/ /g, ''), t: now });
+  },
+  matches(heard) {
+    const h = this.norm(heard);
+    if (h.length < 3) return false;
+    const now = Date.now();
+    const joined = h.replace(/ /g, '');
+    return this.items.some((i) => now - i.t < 20000 && (i.n.includes(h) || i.joined.includes(joined)));
+  },
+};
+
 function onFinal(text) {
   const t = text.trim();
   if (!t) return;
   $('#interim').textContent = '';
+  if (echo.matches(t)) return; // JARVIS hearing itself
   if (isStop(t) && (app.busy || app.speaking)) { stopAll(); return; }
   const m = t.match(wakeRegex());
   if (m) {
@@ -591,7 +612,7 @@ function onFinal(text) {
 function onInterim(text) {
   const el = $('#interim');
   if (!text) { el.textContent = ''; return; }
-  const addressed = wakeRegex().test(text);
+  const addressed = wakeRegex().test(text) && !echo.matches(text);
   if (addressed && app.speaking) mouth.cancel(); // barge-in
   if (addressed || (app.awaiting && !app.speaking)) {
     el.textContent = text;
@@ -846,7 +867,7 @@ function onLinkStatus(status, info) {
     setSpeedUI(settings.speed);
     if (info.screen) app.screen = app.screen || { w: info.screen.w, h: info.screen.h };
     renderPhone(info);
-    renderKeyCard(info.credentials === false);
+    renderKeyCard(info.needs_key === true);
     if (app.booted && !app.announcedLink) { app.announcedLink = true; addNote('Desktop agent connected.'); }
     return;
   }
@@ -1025,8 +1046,8 @@ async function boot() {
   refreshState();
   // Give the agent link a moment before the greeting.
   await new Promise((r) => setTimeout(r, app.link.online ? 0 : 900));
-  let greet = `${partOfDay()}. JARVIS online.`;
-  if (app.link.online && app.link.info?.credentials === false) {
+  let greet = `${partOfDay()}. All systems online.`;
+  if (app.link.online && app.link.info?.needs_key === true) {
     greet += ' One step left: paste your Anthropic API key into the box in the conversation panel.';
     app.announcedLink = true;
   } else if (app.link.online) { greet += ' Desktop link established.'; app.announcedLink = true; }
