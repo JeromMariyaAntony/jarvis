@@ -171,6 +171,17 @@ code { font-family: ui-monospace, Consolas, monospace; font-size: 0.9em; color: 
 .msg.error { border-color: rgba(255, 93, 108, 0.5); background: rgba(255, 93, 108, 0.08); }
 .msg.note { align-self: center; color: var(--muted); font-size: 13px; padding: 2px 8px; background: none; border: 0; }
 .msg a { color: var(--cyan); }
+.keycard { display: grid; gap: 8px; max-width: 100%; width: 100%; border-color: var(--line-strong); }
+.keycard .kc-title { margin: 0; font-weight: 600; }
+.kc-row { display: flex; gap: 8px; }
+.kc-row input {
+  flex: 1; min-width: 0; height: 40px; padding: 0 12px; border-radius: 10px; color: var(--text);
+  border: 1px solid var(--line-strong); background: var(--panel-solid); outline: none; font: inherit;
+}
+.kc-row input:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(63, 210, 255, 0.15); }
+.kc-row .btn-primary { height: 40px; padding: 0 16px; font-size: 12px; letter-spacing: 0.16em; }
+.kc-row .btn-primary:disabled { opacity: 0.6; }
+.kc-status:empty { display: none; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .chip {
   font-size: 12px; padding: 2px 8px; border-radius: 999px;

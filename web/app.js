@@ -782,6 +782,7 @@ function handleEvent(ev) {
       mouth.flush();
       app.replyEl = null;
       jarvisSay(ev.message || 'Something went wrong.', 'error');
+      if (ev.need_key) renderKeyCard(true);
       app.errorUntil = Date.now() + 2500;
       setTimeout(refreshState, 2600);
       break;
@@ -798,6 +799,20 @@ function handleEvent(ev) {
       const verb = { running: 'started', done: 'finished', failed: 'failed', cancelled: 'cancelled' }[ev.status] || ev.status;
       addAction(`Claude Code job ${ev.id} ${verb}`, 'job');
       if (ev.status !== 'running' && ev.summary) addNote(`Job ${ev.id} ${verb}: ${ev.summary}`);
+      break;
+    }
+    case 'key_result': {
+      const card = $('#keyCard');
+      if (ev.ok) {
+        card?.remove();
+        jarvisSay(ev.message);
+      } else if (card) {
+        card.querySelector('.kc-status').textContent = ev.message;
+        card.querySelector('button').disabled = false;
+        card.elements.key.focus();
+      } else {
+        addNote(ev.message);
+      }
       break;
     }
     case 'stopped':
@@ -831,6 +846,7 @@ function onLinkStatus(status, info) {
     setSpeedUI(settings.speed);
     if (info.screen) app.screen = app.screen || { w: info.screen.w, h: info.screen.h };
     renderPhone(info);
+    renderKeyCard(info.credentials === false);
     if (app.booted && !app.announcedLink) { app.announcedLink = true; addNote('Desktop agent connected.'); }
     return;
   }
@@ -852,6 +868,39 @@ function onLinkStatus(status, info) {
     pill.dataset.link = 'offline';
     text.textContent = status === 'unpaired' ? 'Not paired' : 'Agent offline';
   }
+}
+
+// One-time setup: the agent has no Anthropic credentials yet, so ask for an API key right in the conversation.
+function renderKeyCard(show) {
+  let card = $('#keyCard');
+  if (!show) { card?.remove(); return; }
+  if (card) return;
+  hideEmpty();
+  card = document.createElement('form');
+  card.id = 'keyCard';
+  card.className = 'msg jarvis keycard';
+  card.innerHTML = `
+    <p class="kc-title">One step left: connect me to Claude</p>
+    <p class="help">Paste your Anthropic API key. Create one at
+      <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">platform.claude.com → API keys</a>;
+      it starts with <code>sk-ant-</code>. It is saved only on this computer.</p>
+    <div class="kc-row">
+      <input name="key" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-…" aria-label="Anthropic API key">
+      <button class="btn-primary" type="submit">Connect</button>
+    </div>
+    <p class="kc-status help" role="status"></p>`;
+  card.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const key = card.elements.key.value.trim();
+    const status = card.querySelector('.kc-status');
+    if (!key) { status.textContent = 'Paste the key first.'; return; }
+    if (!app.link.online) { status.textContent = 'The desktop agent is offline. Start JARVIS first.'; return; }
+    status.textContent = 'Checking the key with Anthropic…';
+    card.querySelector('button').disabled = true;
+    app.link.send({ type: 'set_key', key });
+  });
+  feed.appendChild(card);
+  scrollFeed();
 }
 
 // ------------------------------------------------------------------ settings dialog
@@ -977,7 +1026,10 @@ async function boot() {
   // Give the agent link a moment before the greeting.
   await new Promise((r) => setTimeout(r, app.link.online ? 0 : 900));
   let greet = `${partOfDay()}. JARVIS online.`;
-  if (app.link.online) { greet += ' Desktop link established.'; app.announcedLink = true; }
+  if (app.link.online && app.link.info?.credentials === false) {
+    greet += ' One step left: paste your Anthropic API key into the box in the conversation panel.';
+    app.announcedLink = true;
+  } else if (app.link.online) { greet += ' Desktop link established.'; app.announcedLink = true; }
   else if (settings.apiKey) greet += ' Running in browser mode.';
   else greet += ' The desktop agent isn’t connected yet.';
   jarvisSay(greet);

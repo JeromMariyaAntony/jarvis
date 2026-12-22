@@ -15,6 +15,7 @@ import logging
 import logging.handlers
 import os
 import platform
+import re
 import secrets
 import shutil
 import subprocess
@@ -182,10 +183,46 @@ def block_input(block) -> dict:
         return {}
 
 
+ENV_FILE = ROOT / ".env"
+KEY_RE = re.compile(r"sk-ant-[A-Za-z0-9_-]{20,400}")
+NEED_KEY_MESSAGE = "I'm not connected to Claude yet. Paste your Anthropic API key into the box in my window."
+
+
+def has_credentials() -> bool:
+    """True if the SDK has something to authenticate with: an env var or an `ant auth login` profile."""
+    if os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_PROFILE"):
+        return True
+    return (Path.home() / ".config" / "anthropic" / "credentials").is_dir()
+
+
+def save_api_key(key: str) -> None:
+    """Write ANTHROPIC_API_KEY into agent/.env, creating it from .env.example when needed."""
+    template = ENV_FILE if ENV_FILE.exists() else ROOT / ".env.example"
+    lines = template.read_text(encoding="utf-8").splitlines() if template.exists() else []
+    out, done = [], False
+    for line in lines:
+        if not done and re.match(r"\s*#?\s*ANTHROPIC_API_KEY\s*=", line):
+            out.append(f"ANTHROPIC_API_KEY={key}")
+            done = True
+        else:
+            out.append(line)
+    if not done:
+        out.append(f"ANTHROPIC_API_KEY={key}")
+    tmp = ROOT / ".env.saving"
+    tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+    os.replace(tmp, ENV_FILE)
+
+
+def is_auth_error(e: Exception) -> bool:
+    msg = (getattr(e, "message", None) or str(e)).lower()
+    return isinstance(e, anthropic.AuthenticationError) or (
+        not isinstance(e, anthropic.APIStatusError) and ("authentication" in msg or "api_key" in msg))
+
+
 def friendly_error(e: Exception) -> str:
     msg = getattr(e, "message", None) or str(e)
     if isinstance(e, anthropic.AuthenticationError):
-        return "My Anthropic API key is missing or invalid. Add ANTHROPIC_API_KEY to agent/.env and restart me."
+        return "Anthropic rejected my API key. Paste a new key into the box in my window."
     if isinstance(e, anthropic.PermissionDeniedError):
         return f"This API key doesn't have access to {MODEL}."
     if isinstance(e, anthropic.NotFoundError):
@@ -201,7 +238,7 @@ def friendly_error(e: Exception) -> str:
     if isinstance(e, anthropic.APIConnectionError):
         return "I can't reach the AI service. Check the internet connection."
     if "authentication" in msg.lower() or "api_key" in msg.lower():
-        return "I have no Anthropic credentials. Add ANTHROPIC_API_KEY to agent/.env and restart me."
+        return NEED_KEY_MESSAGE
     return f"Something went wrong: {msg[:200]}"
 
 
@@ -252,6 +289,7 @@ class Jarvis:
             "screen": {"w": mw, "h": mh}, "os": platform.system(), "busy": self.busy,
             "shell": pc_tools.ALLOW_SHELL, "claude_code": self.jobs.available,
             "phone_link": phone, "phone_qr": remote.qr_svg_data_uri(phone) if phone else None,
+            "credentials": has_credentials(),
         }
 
     async def _on_job_finished(self, job: jobs.Job) -> None:
@@ -270,8 +308,43 @@ class Jarvis:
             self.messages.append({"role": "assistant", "content": "Noted."})
 
     # ---- commands -----------------------------------------------------------
+    async def set_api_key(self, key: str) -> dict:
+        """Check a pasted API key with a free Models API call, then save it to agent/.env and use it."""
+        def result(ok: bool, message: str) -> dict:
+            return {"type": "key_result", "ok": ok, "message": message}
+
+        key = key.strip()
+        if not KEY_RE.fullmatch(key):
+            return result(False, "That doesn't look like an Anthropic API key. It starts with sk-ant-.")
+        client = anthropic.AsyncAnthropic(api_key=key)
+        try:
+            await client.models.retrieve(MODEL)
+        except anthropic.AuthenticationError:
+            return result(False, "Anthropic rejected that key. Copy the whole key and try again.")
+        except (anthropic.PermissionDeniedError, anthropic.NotFoundError):
+            return result(False, f"That key works, but it can't use {MODEL}.")
+        except anthropic.APIConnectionError:
+            return result(False, "I couldn't reach Anthropic to check the key. Check the internet connection.")
+        except anthropic.APIStatusError as e:
+            return result(False, f"Anthropic returned an error ({e.status_code}) while checking the key. Try again.")
+        try:
+            await asyncio.to_thread(save_api_key, key)
+        except OSError as e:
+            log.error("Couldn't save the API key to %s: %s", ENV_FILE, e.__class__.__name__)
+            return result(False, "The key works, but I couldn't save it to agent/.env.")
+        os.environ["ANTHROPIC_API_KEY"] = key
+        old, self.client = self.client, client
+        if old is not None:
+            await old.close()
+        log.info("API key verified and saved to agent/.env.")
+        return result(True, "Key accepted. All systems online. Say Jarvis and tell me what you need.")
+
     async def submit(self, text: str) -> None:
         await self.stop(announce=False)  # a new command interrupts the running one
+        if not has_credentials():
+            await self.broadcast({"type": "error", "message": NEED_KEY_MESSAGE, "need_key": True})
+            await self.broadcast({"type": "done"})
+            return
         if self.messages and IDLE_RESET_MINUTES > 0 and time.monotonic() - self.last_activity > IDLE_RESET_MINUTES * 60:
             self.messages = []
             log.info("Idle for a while; starting a fresh conversation.")
@@ -327,7 +400,7 @@ class Jarvis:
         except Exception as e:
             log.exception("Task failed")
             self._repair_history("Not executed: an error interrupted the task.")
-            await self.broadcast({"type": "error", "message": friendly_error(e)})
+            await self.broadcast({"type": "error", "message": friendly_error(e), "need_key": is_auth_error(e)})
         self.last_activity = time.monotonic()
         await self.broadcast({"type": "done"})
 
@@ -579,6 +652,11 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 await jarvis.reset()
             elif kind == "settings":
                 await jarvis.set_speed(data.get("speed"))
+            elif kind == "set_key":  # never log this message: it carries the API key
+                res = await jarvis.set_api_key(str(data.get("key", ""))[:500])
+                await ws.send_json(res)
+                if res["ok"]:
+                    await jarvis.broadcast(jarvis.ready_event())
             elif kind == "ping":
                 await ws.send_json({"type": "pong"})
     finally:
@@ -707,7 +785,7 @@ def main() -> None:
     jarvis = Jarvis()
     sw, sh = computer.screen_size()
     mw, mh = computer.model_size()
-    has_key = bool(os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_PROFILE"))
+    has_key = has_credentials()
     print(
         "\n  J.A.R.V.I.S. desktop agent\n"
         f"  model {MODEL} · speed {DEFAULT_SPEED} · screen {sw}x{sh} -> {mw}x{mh}"
@@ -719,7 +797,7 @@ def main() -> None:
         "  Emergency stop: say \"stop\", press Esc in the JARVIS window, or slam the mouse into a screen corner.\n"
     )
     if not has_key:
-        log.warning("No ANTHROPIC_API_KEY found. Put it in agent/.env (or run `ant auth login`).")
+        log.warning("No Anthropic credentials yet: paste an API key into the JARVIS window (it is saved to agent/.env).")
     app = web.Application()
     app.router.add_get("/ws", ws_handler)
     app.router.add_get("/health", health)

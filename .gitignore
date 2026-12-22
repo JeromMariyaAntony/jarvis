@@ -5,6 +5,7 @@ agent/.venv/
 
 # Secrets and local state - never commit
 agent/.env
+agent/.env.saving
 agent/.jarvis_token
 agent/.tunnel_pid
 agent/jarvis.log*
