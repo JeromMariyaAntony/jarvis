@@ -49,7 +49,7 @@ flowchart LR
 
 - **Voice runs in the browser.** It uses the Web Speech API (Chrome and Edge) for the wake word and dictation, and the browser's voices for speech. Edge's "Natural" voices sound best.
 - **The agent runs on your PC.** It holds the conversation and calls Claude (`claude-opus-5-5`) with the `computer_toolset_20260801` toolset, web search and fetch, and its own tools. It executes every action locally.
-- **The UI is static** (`web/`). GitHub Pages hosts it, and the agent also serves its own copy at `http://localhost:8765`.
+- **The UI is static** (`web/`). GitHub Pages hosts it from the `gh-pages` branch (run `deploy-web.bat` after changing it), and the agent also serves its own copy at `http://localhost:8765`.
 
 ## Quick start (Windows)
 
@@ -143,7 +143,7 @@ web/              Static HUD (GitHub Pages + served locally)
   index.html, styles.css, app.js   voice, orb, live vision, agent link
   brain-browser.js                 browser mode (no agent)
 scripts/          PowerShell helpers behind the .bat files
-*.bat             start / stop / autostart / phone setup
+*.bat             start / stop / autostart / phone setup / deploy-web
 ```
 
 ## License
