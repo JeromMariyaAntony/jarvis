@@ -13,18 +13,25 @@ const DEFAULTS = {
   token: '',
   apiKey: '',
   voiceURI: '',
-  rate: 1.05,
+  rate: 1,
   lang: '',
   wake: !IS_MOBILE, // phones: tap the orb to talk (always-on listening drains battery and beeps on Android)
   wakeWord: 'jarvis',
   speak: true,
-  speed: 'balanced',
+  converse: true, // after a reply, keep listening for a follow-up without the wake word
+  speed: 'quick',
+  speedChosen: false,
   booted: false,
 };
 
 const store = {
   load() {
-    try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem('jarvis.settings') || '{}') }; }
+    try {
+      const s = { ...DEFAULTS, ...JSON.parse(localStorage.getItem('jarvis.settings') || '{}') };
+      if (s.rate === 1.05) s.rate = 1; // old default: natural voices sound best at normal speed
+      if (!s.speedChosen) s.speed = 'quick'; // fastest replies unless the user picked another speed
+      return s;
+    }
     catch { return { ...DEFAULTS }; }
   },
   save(s) { try { localStorage.setItem('jarvis.settings', JSON.stringify(s)); } catch { /* private mode */ } },
@@ -214,8 +221,23 @@ class MicMeter {
 }
 
 // ------------------------------------------------------------------ speech out
-const PREFERRED_VOICES = [/ryan.*natural/i, /guy.*natural/i, /thomas.*natural/i, /google uk english male/i,
-  /daniel/i, /george/i, /ryan/i, /natural/i, /google us english/i];
+const PREFERRED_VOICES = [
+  /andrew.*multilingual.*natural/i, /brian.*multilingual.*natural/i, /ava.*multilingual.*natural/i,
+  /emma.*multilingual.*natural/i, /andrew.*natural/i, /brian.*natural/i, /ryan.*natural/i, /christopher.*natural/i,
+  /guy.*natural/i, /eric.*natural/i, /aria.*natural/i, /jenny.*natural/i, /sonia.*natural/i, /natural/i,
+  /google us english/i, /google uk english male/i, /premium/i, /enhanced/i, /daniel/i, /samantha/i];
+
+// Edge and Chrome load their best (online, neural) voices a moment after the page opens. Don't start
+// talking with a robotic fallback voice before they arrive.
+const voiceGate = { since: performance.now() };
+function voicesReady() {
+  if (!('speechSynthesis' in window)) return true;
+  const voices = speechSynthesis.getVoices();
+  if (settings.voiceURI && voices.some((v) => v.voiceURI === settings.voiceURI)) return true;
+  if (voices.some((v) => /natural|google|premium|enhanced/i.test(v.name))) return true;
+  return performance.now() - voiceGate.since > 3000;
+}
+if ('speechSynthesis' in window) speechSynthesis.addEventListener?.('voiceschanged', () => mouth?.pump());
 
 function pickVoice(voices) {
   if (settings.voiceURI) {
@@ -279,13 +301,15 @@ class Mouth {
   }
   pump() {
     if (this.speaking || this.blocked || !this.q.length) return;
-    const text = this.q.shift();
+    if (!voicesReady()) { clearTimeout(this.waitVoices); this.waitVoices = setTimeout(() => this.pump(), 150); return; }
+    let text = this.q.shift();
+    while (this.q.length && text.length + this.q[0].length < 400) text += ' ' + this.q.shift();
     const gen = this.gen;
     const u = new SpeechSynthesisUtterance(text);
     echo.add(text);
     const voice = pickVoice(speechSynthesis.getVoices());
     if (voice) { u.voice = voice; u.lang = voice.lang; }
-    u.rate = Number(settings.rate) || 1.05;
+    u.rate = Number(settings.rate) || 1;
     u.onboundary = () => orb.kick();
     let finished = false;
     const finish = () => {
@@ -531,7 +555,7 @@ const mouth = new Mouth((speaking) => {
   app.speaking = speaking;
   if (!speaking && app.followUp && !app.busy) {
     app.followUp = false;
-    armListening(8000, false);
+    armListening(followUpMs(), false);
   }
   refreshState();
 });
@@ -547,6 +571,8 @@ const STOP_RE = /^(?:(?:ok(?:ay)?|please|jarvis|hey)[\s,]+)*(?:stop|cancel|abort
 const isStop = (t) => t.length < 40 && STOP_RE.test(t.trim());
 
 let awaitTimer = null;
+// How long JARVIS keeps listening for a follow-up after it finishes talking.
+const followUpMs = () => (settings.converse ? 20000 : 8000);
 function armListening(ms = 8000, withChime = true) {
   if (!ears.supported) { $('#cmdInput').focus(); return; }
   if (!ears.wanted) { ears.start(); app.tempEars = true; }
@@ -604,6 +630,7 @@ function onFinal(text) {
   }
   if (app.awaiting && !app.speaking) {
     disarm();
+    if (isStop(t)) return;
     submitCommand(t);
   }
   // Anything else wasn't addressed to JARVIS (or is JARVIS hearing itself): ignore.
@@ -810,8 +837,8 @@ function handleEvent(ev) {
     case 'done':
       mouth.flush();
       app.busy = false;
-      app.followUp = /\?\s*$/.test(app.replyText.trim());
-      if (app.followUp && !app.speaking) { app.followUp = false; armListening(8000, false); }
+      app.followUp = settings.converse || /\?\s*$/.test(app.replyText.trim());
+      if (app.followUp && !app.speaking) { app.followUp = false; armListening(followUpMs(), false); }
       app.replyEl = null;
       setProgress('');
       refreshState();
@@ -961,6 +988,7 @@ function openSettings() {
   form.wake.checked = settings.wake;
   form.wakeWord.value = settings.wakeWord;
   form.speak.checked = settings.speak;
+  form.converse.checked = settings.converse;
   form.agentUrl.disabled = SERVED_BY_AGENT;
   dialog.showModal();
 }
@@ -976,11 +1004,12 @@ dialog.addEventListener('close', () => {
     token: form.token.value.trim(),
     apiKey: form.apiKey.value.trim(),
     voiceURI: $('#voiceSelect').value,
-    rate: Number(form.rate.value) || 1.05,
+    rate: Number(form.rate.value) || 1,
     lang: form.lang.value.trim(),
     wake: form.wake.checked,
     wakeWord: form.wakeWord.value.trim().toLowerCase() || 'jarvis',
     speak: form.speak.checked,
+    converse: form.converse.checked,
   };
   store.save(settings);
   if (!settings.speak) mouth.cancel();
@@ -1007,6 +1036,7 @@ $('#micBtn').addEventListener('click', () => {
 });
 document.querySelectorAll('#speedSeg button').forEach((b) => b.addEventListener('click', () => {
   settings.speed = b.dataset.speed;
+  settings.speedChosen = true;
   store.save(settings);
   setSpeedUI(settings.speed);
   app.link.send({ type: 'settings', speed: settings.speed });
