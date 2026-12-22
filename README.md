@@ -25,7 +25,7 @@ out loud. It works like ChatGPT's *Skydive* and runs on your own Windows PC, pow
 | **Fast paths** | Launches apps, opens sites and runs PowerShell directly instead of clicking around, so common requests finish in seconds. |
 | **Claude Code jobs** | Coding and project work (apps, websites, scripts, bug fixes, refactors) goes to Claude Code running headless in the background. JARVIS stays free and announces the result when it's done. |
 | **Web knowledge** | Web search and page reading for news, weather, prices and scores. |
-| **Talks back** | Streams spoken replies sentence by sentence. You can interrupt it ("Jarvis…" or "stop") at any time. |
+| **Talks like Claude** | Warm, natural replies in a neural voice (Edge's "Natural" voices on Windows). Conversation mode keeps listening after each reply, so you only say "Jarvis" once. Interrupt with "Jarvis…" or "stop" at any time. |
 | **Phone** | Use JARVIS on your phone, either on its own (browser mode) or as a remote control for your laptop through a secure tunnel. |
 
 ## How it works
@@ -77,15 +77,15 @@ Double-click **`install-autostart.bat`**. From then on JARVIS starts silently wh
 Without an API key, JARVIS runs each command through Claude Code (`claude -p`) on the login Claude Code already uses. Usage counts toward your Claude plan's limits, with no API billing.
 
 - **Capabilities:** it can do everything Claude Code can: PowerShell, files, coding and web search. It sees and operates the screen through `agent/screen.py` (screenshot, click, type, scroll, focus a window), so the Vision panel and action timeline still work.
-- **Speed:** quick questions take 2–4 seconds and on-screen tasks around 30 seconds. The API mode is faster for long multi-step clicking.
+- **Speed:** one Claude Code session stays open, and every command arrives with a live screenshot. Questions are answered in about a second, opening an app takes about 3 seconds, and multi-step clicking takes longer. **Quick** (the default) thinks least; **Balanced** thinks more for harder tasks.
 - **Memory:** the conversation continues across commands and starts fresh after 30 idle minutes, or when you press reset.
 - **Switching:** add an API key at any time and JARVIS switches to the API automatically. Set `JARVIS_BRAIN` to force one mode.
 
 ## On your phone
 
-**Option A — JARVIS on its own (browser mode).** Open https://jerommariyaantony.github.io/jarvis/ in Chrome (Android) or Safari (iPhone) and choose *Add to Home Screen*. In ⚙ Settings, add your Anthropic API key; it stays on the phone. Tap the orb and talk. It can chat, search the web, open links and set timers.
+**Option A — JARVIS on its own (browser mode, needs a paid API key).** Open https://jerommariyaantony.github.io/jarvis/ in Chrome (Android) or Safari (iPhone) and choose *Add to Home Screen*. In ⚙ Settings, add your Anthropic API key; it stays on the phone. Tap the orb and talk. It can chat, search the web, open links and set timers.
 
-**Option B — control your laptop from anywhere.**
+**Option B (free) — talk to JARVIS on your laptop from anywhere.** It runs on your laptop's Claude Code login, so the phone needs no key.
 1. On the laptop, run **`setup-phone.bat`**. It installs Cloudflare's tunnel tool and turns on `JARVIS_REMOTE`. Then restart JARVIS.
 2. On the laptop, open ⚙ Settings in the JARVIS window and **scan the QR code** with your phone.
 3. Your phone is now paired. Talk to it and JARVIS works on your laptop while the Vision panel shows you its screen.

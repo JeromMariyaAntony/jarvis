@@ -134,11 +134,12 @@
       <fieldset>
         <legend>Voice</legend>
         <label>Voice<select name="voiceURI" id="voiceSelect"></select></label>
-        <label>Speaking rate <output id="rateOut">1.05</output><input name="rate" type="range" min="0.8" max="1.5" step="0.05"></label>
+        <label>Speaking rate <output id="rateOut">1.00</output><input name="rate" type="range" min="0.8" max="1.5" step="0.05"></label>
         <label>Recognition language<input name="lang" type="text" placeholder="en-US" spellcheck="false"></label>
         <label class="check"><input name="wake" type="checkbox"> Always listen for the wake word</label>
         <label>Wake word<input name="wakeWord" type="text" spellcheck="false"></label>
         <label class="check"><input name="speak" type="checkbox"> Speak replies aloud</label>
+        <label class="check"><input name="converse" type="checkbox"> Conversation mode: after a reply, keep listening for 20 seconds so you can answer without saying the wake word</label>
       </fieldset>
 
       <div class="sheet-actions">

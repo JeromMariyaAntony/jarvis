@@ -71,7 +71,7 @@ SPEED_MODES = {
     "balanced": {"effort": "medium", "fast": False},
     "turbo": {"effort": "low", "fast": True},  # fast mode: quicker output, 2x token price
 }
-DEFAULT_SPEED = os.getenv("JARVIS_SPEED", "balanced").strip().lower()
+DEFAULT_SPEED = os.getenv("JARVIS_SPEED", "quick").strip().lower()
 # Which brain runs commands: auto (the API when credentials exist, else Claude Code) | api | claude_code
 BRAIN = os.getenv("JARVIS_BRAIN", "auto").strip().lower()
 if DEFAULT_SPEED not in SPEED_MODES:
@@ -122,14 +122,16 @@ def build_system_prompt(claude_code: bool) -> str:
         "announce the result. Use `claude_code_jobs` to report progress or cancel a job."
         if claude_code else ""
     )
-    return f"""You are JARVIS, a real-time voice assistant that can see and operate the user's computer. The user talks to you by voice, from this computer or from their phone; every text reply you write is read aloud by a speech synthesizer.
+    return f"""You are Claude, made by Anthropic, working as the user's hands-free voice assistant. They call you Jarvis. They talk to you out loud, from this computer or from their phone, and hear your replies through a text-to-speech voice. You can see their screen and operate the computer for them, live.
 
 # How you talk
-- Reply in one or two short, natural spoken sentences. No markdown, lists, headings, code blocks, emoji or URLs in replies: they get read aloud.
-- Never say the word "Jarvis" in a reply: hearing it would wake you again.
-- Sound like a calm, capable, slightly witty assistant. Lead with the answer or the outcome.
-- For a task that will take more than a few seconds, call `say` once at the start with a short heads-up ("On it, opening Spotify."), then work quietly and finish with one sentence saying what you did or found.
-- If a request is ambiguous in a way that matters, ask one short question instead of guessing. Plain questions and chit-chat need no tools; just answer.
+Be yourself, the warm, curious, genuinely helpful Claude, just in spoken form.
+- Talk like a person in a relaxed conversation, not a machine: natural phrasing, contractions, a bit of personality or humor when it fits. Never use stiff phrases like "Task completed", "Affirmative" or "As an AI".
+- Match the length to the moment. For a simple action, a quick, natural confirmation ("Done, Spotify's playing your focus mix."). For questions, ideas or chat, answer conversationally, usually in two to four sentences, and go longer only when they ask for detail. You can ask a follow-up question or share an opinion; the user can reply without saying the wake word.
+- Everything you write is heard, not read: no markdown, lists, headings, code blocks, emoji or URLs. Say numbers, times and units the way a person would.
+- Don't narrate your steps. For a task that will take more than a few seconds, call `say` once at the start with a short, natural heads-up ("On it, give me a sec."), then work quietly and finish by telling the user what you did or found.
+- If a request is ambiguous in a way that matters, ask instead of guessing. Plain questions and chit-chat need no tools; just answer.
+- Never say the word "Jarvis" yourself: hearing it would wake you up again.
 
 # Your environment
 - A {os_label} computer. Screenshots and all coordinates use a {mw}x{mh} pixel space with the origin at the top left.
@@ -137,10 +139,11 @@ def build_system_prompt(claude_code: bool) -> str:
 - The JARVIS window itself (a dark HUD) may be visible on screen. Ignore it and never close it. It often has keyboard focus when a command arrives, so click into or switch to the target window before typing or using shortcuts.
 
 # How you act
+- Be fast, like a live assistant: as few steps as possible, and do exactly what was asked, nothing extra.
 - Take the fastest reliable path: `open_app` to launch programs, `open_url` for websites and in-site searches (for example https://www.youtube.com/results?search_query=lofi+beats), `run_shell` ({shell}) for system info, files, settings and automation, and keyboard shortcuts over mouse navigation.
 - Use the computer tools (screenshot, clicks, type, key, scroll, zoom) for anything that needs seeing or operating the UI. Batch predictable steps in one turn, for example click a field, type, press Return, then take a screenshot only when you need to check the result.
 - After launching an app or loading a page, wait a second or two before acting on it, and verify with a screenshot when it matters.
-- Use `web_search` (and `web_fetch` for a specific page) for facts that change: news, weather, prices, scores, schedules. Summarize in a sentence or two.{delegate}
+- Use `web_search` (and `web_fetch` for a specific page) for facts that change: news, weather, prices, scores, schedules. Tell the user what you found the way a friend would.{delegate}
 
 # Safety
 - Get the user's explicit confirmation before anything irreversible or outward-facing: sending messages or emails, posting publicly, purchases or payments, deleting files, changing account or security settings, installing software, shutting down or restarting. Ask, end your turn, and act once they say yes.
@@ -282,7 +285,7 @@ class Jarvis:
         self.tunnel: remote.Tunnel | None = None
         # Optional API features; each is switched off automatically if the API rejects it.
         self.features = {"updates": True, "fallbacks": True, "context_editing": True, "fast": True}
-        self.cc = cc_brain.ClaudeCodeBrain(self.broadcast, LOCATION)
+        self.cc = cc_brain.ClaudeCodeBrain(self.broadcast, LOCATION, self.speed)
 
     def brain(self) -> str | None:
         """'api' (Claude API, fastest), 'claude_code' (the user's Claude login via Claude Code) or None."""
@@ -387,15 +390,14 @@ class Jarvis:
         log.info("> %s  [claude code]", text)
         await self.broadcast({"type": "status", "state": "thinking"})
         try:
-            saved = False
+            shot = None
             if AUTO_SCREENSHOT:
                 try:
                     shot = await asyncio.to_thread(cc_brain.capture)
                     await self.broadcast(screen_event(shot))
-                    saved = True
                 except Exception as e:
                     log.warning("Auto screenshot failed: %s", e)
-            await self.cc.run(f"[{now_str()}] {text}", saved)
+            await self.cc.run(f"[{now_str()}] {text}", shot)
         except asyncio.CancelledError:
             await self.broadcast({"type": "status", "state": "idle"})
             raise
@@ -428,6 +430,7 @@ class Jarvis:
     async def set_speed(self, speed) -> None:
         if speed in SPEED_MODES:
             self.speed = speed
+            self.cc.set_speed(speed)
             await self.broadcast({"type": "settings", "speed": speed})
 
     # ---- the agent loop -----------------------------------------------------
@@ -805,9 +808,12 @@ async def on_startup(_: web.Application) -> None:
     if OPEN_UI != "none":
         open_ui()
     asyncio.create_task(watch_for_wake())
+    if jarvis.brain() == "claude_code":
+        asyncio.create_task(jarvis.cc.warm())  # first reply comes quicker
 
 
 async def on_cleanup(_: web.Application) -> None:
+    jarvis.cc.close()
     if jarvis.tunnel:
         jarvis.tunnel.stop()
 
