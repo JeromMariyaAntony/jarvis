@@ -32,6 +32,9 @@ SHOT_FILE = AGENT_DIR / ".screens" / "latest.jpg"
 # The model Claude Code runs JARVIS on. Empty: Claude Code's default for the user's plan.
 MODEL = os.getenv("JARVIS_CC_MODEL", "claude-opus-5-5").strip()
 TIMEOUT = float(os.getenv("JARVIS_CC_TIMEOUT_MINUTES", "20")) * 60
+# Claude in Chrome: JARVIS reads and works websites in the user's own signed-in Chrome, as text.
+CHROME = os.getenv("JARVIS_CC_CHROME", "true").strip().lower() not in ("0", "false", "no", "off")
+NOTES_FILE = jobs.WORKSPACE / "CLAUDE.md"  # what JARVIS knows about the user; Claude Code loads it every session
 EFFORT_FOR_SPEED = {"quick": "low", "balanced": "medium", "turbo": "low"}
 
 
@@ -44,6 +47,8 @@ def _python_exe() -> Path:
 
 SCREEN = f'"{_python_exe().as_posix()}" "{(AGENT_DIR / "screen.py").as_posix()}"'
 SCREEN_TOOLS = "mcp__jarvis"  # look / act / windows, from screen_mcp.py
+RESUME_NOTE = ("(Your session stopped unexpectedly in the middle of my last request and has just restarted. Check what "
+               "you'd already done, without repeating anything that sends or changes something, then carry on.)")
 ECHO = "[echo]"  # Claude's reply when a "request" was really JARVIS's own voice
 PASS_ENV = ("JARVIS_OVERLAY", "JARVIS_OVERLAY_PORT", "JARVIS_CURSOR_GLIDE", "JARVIS_SCREENSHOT_MAX_EDGE",
             "JARVIS_SCREENSHOT_QUALITY")
@@ -81,7 +86,8 @@ terms), drops words, and sometimes cuts a sentence short. Work out what they mos
 conversation, and act on that; only ask when you really can't tell, and then ask one short question.
 - If a message is just a piece of what you said a moment ago (the microphone picked up your own voice), reply with \
 exactly [echo] and nothing else; it won't be shown or spoken.
-- If a request is ambiguous in a way that matters, ask instead of guessing.
+- If a request is ambiguous in a way that matters, ask instead of guessing. Never answer from the wrong place: if \
+it isn't clear which account, inbox or file they mean, ask.
 - Never say the word "Jarvis" yourself: hearing it would wake you up again.
 
 How you work:
@@ -102,6 +108,19 @@ list of steps (click, double, right, move, drag, scroll, type, key, wait, open, 
 screenshot, so you see the result without a separate look. Plan the whole sequence you can predict and send it as one \
 `act` call (for example: click the search box, type the query, press Enter), and give it a short label in plain words \
 ("Searching YouTube for lofi beats"), which the user sees as a caption. Coordinates are pixels in the screenshot.
+- Websites: you can drive the user's own Chrome, signed in to their accounts, with your Claude in Chrome tools. For \
+anything on the web (email or calendars in the browser, web apps, forms, articles), use those instead of screenshots: \
+navigate, read the whole page as text (get_page_text or read_page), find and click elements. It's much faster and \
+reads everything accurately. Work in a tab the user can see, and bring that Chrome window to the front with `act` focus \
+so they can watch. Use the screen tools for desktop apps.
+- Be thorough when asked to read or check something. "Check all my emails" means going through every email in the period \
+that matters (today's or the unread ones, all of them, past the first page), opening the ones whose preview isn't \
+enough. Then tell them what matters (events with day, time and place, deadlines, anything that needs a reply) in \
+plain spoken sentences, never a list or bold text even when there's a lot, and say how many you went through. Don't stop after a few previews, and don't claim you checked something \
+you didn't.
+- Your notes: {NOTES_FILE.as_posix()} holds what you know about the user (their accounts, names, preferences) and is \
+loaded every time you start. When you learn something lasting, like which account "my university email" means, add \
+one short line there.
 - Fastest routes first: `open` launches apps, files, folders, sites and settings and brings the window to the front in one \
 step (notepad, calc, spotify:, ms-settings:bluetooth, "https://www.youtube.com/results?search_query=lofi+beats"); go \
 straight to a URL instead of clicking through menus; use keyboard shortcuts (ctrl+l for the address bar, ctrl+t new tab, \
@@ -123,6 +142,10 @@ installing software, changing security settings, shutting down), ask the user to
 something, mention it to the user instead of doing it.
 - Never type passwords, card numbers or other secrets unless the user dictated them in this conversation.
 - If the screen helper reports an emergency stop, stop and tell the user."""
+
+
+class SessionDied(Exception):
+    """Claude Code stopped in the middle of a turn."""
 
 
 class ClaudeCodeError(Exception):
@@ -173,6 +196,21 @@ def _label(name: str, inp: dict) -> tuple[str, dict]:
             names = [k for st in steps if isinstance(st, dict) for k in st if k != "repeat"]
             label = "Working the screen: " + ", ".join(names[:5]) if names else "Working the screen"
         return (label[:70] + "…" if len(label) > 70 else label), marker
+    if name.startswith("mcp__claude-in-chrome__"):
+        tool = name.rsplit("__", 1)[-1]
+        if tool == "navigate":
+            url = str(inp.get("url", ""))
+            host = re.sub(r"^https?://(www\.)?", "", url).split("/")[0]
+            return (f"Opening {host}" if host and url not in ("back", "forward") else "Going back"), {}
+        if tool == "find":
+            return ("Looking for " + str(inp.get("query", "it")))[:70], {}
+        labels = {"get_page_text": "Reading the page", "read_page": "Reading the page", "form_input": "Filling in a form",
+                  "tabs_context_mcp": "Getting the browser ready", "tabs_create_mcp": "Opening a new tab",
+                  "tabs_close_mcp": "Closing a tab", "javascript_tool": "Working in the page",
+                  "computer": "Working in Chrome", "read_console_messages": "Checking the page"}
+        return labels.get(tool, "Working in Chrome"), {}
+    if name == "ToolSearch":
+        return "Getting tools ready", {}
     if name in ("Bash", "PowerShell"):
         cmd = str(inp.get("command", ""))
         clicks = re.findall(r"\b(?:click|double|triple|right|move)\s+(\d+)\s+(\d+)", cmd) if "screen.py" in cmd or "$S" in cmd else []
@@ -204,6 +242,8 @@ class ClaudeCodeBrain:
         self.effort = EFFORT_FOR_SPEED.get(speed, "medium")
         self.proc: asyncio.subprocess.Process | None = None
         self._stderr: collections.deque[str] = collections.deque(maxlen=40)
+        self.busy = False
+        self._stale = False  # settings changed during a task: restart the session after it
 
     @property
     def available(self) -> bool:
@@ -223,8 +263,12 @@ class ClaudeCodeBrain:
     def set_speed(self, speed: str) -> None:
         effort = EFFORT_FOR_SPEED.get(speed, "medium")
         if effort != self.effort:
+            log.info("Speed set to %s (effort %s).", speed, effort)
             self.effort = effort
-            self.close()  # the next command reopens the same conversation with the new effort
+            if self.busy:
+                self._stale = True  # don't kill the task that's running; switch when it's done
+            else:
+                self.close()  # the next command reopens the same conversation with the new effort
 
     async def warm(self) -> None:
         """Open the session ahead of the first command so the first reply is quick."""
@@ -241,6 +285,8 @@ class ClaudeCodeBrain:
                 "--mcp-config", mcp_config(), "--allowedTools", SCREEN_TOOLS,
                 "--permission-mode", jobs.PERMISSION_MODE, "--effort", self.effort,
                 "--append-system-prompt", self.prompt, "--add-dir", str(SHOT_FILE.parent)]
+        if CHROME:
+            args.append("--chrome")
         if MODEL:
             args += ["--model", MODEL]
         if self.session_id:
@@ -265,9 +311,19 @@ class ClaudeCodeBrain:
         content: list = [{"type": "text", "text": text}]
         if shot:
             content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": shot["b64"]}})
+        self.busy = True
         try:
             try:
-                await asyncio.wait_for(self._turn(content), TIMEOUT)
+                try:
+                    await asyncio.wait_for(self._turn(content), TIMEOUT)
+                except SessionDied as died:
+                    if not self.session_id:
+                        raise ClaudeCodeError(str(died)) from None
+                    log.warning("Claude Code stopped in the middle of a task (%s); resuming it.", died)
+                    self.close()
+                    await asyncio.wait_for(self._turn([{"type": "text", "text": RESUME_NOTE}]), TIMEOUT)
+            except SessionDied as died:
+                raise ClaudeCodeError(str(died)) from None
             except ClaudeCodeError as e:
                 if self.session_id and "no conversation found" in str(e).lower():
                     self.reset()  # the saved conversation is gone: start a new one
@@ -283,6 +339,11 @@ class ClaudeCodeBrain:
         except BaseException:
             self.close()
             raise
+        finally:
+            self.busy = False
+            if self._stale:
+                self._stale = False
+                self.close()
 
     async def _turn(self, content: list) -> None:
         proc = await self._ensure()
@@ -306,7 +367,7 @@ class ClaudeCodeBrain:
                 detail = "\n".join(self._stderr) or f"Claude Code exited with code {proc.returncode}"
                 if "no conversation found" in detail.lower():
                     raise ClaudeCodeError(detail)
-                raise ClaudeCodeError(friendly(detail))
+                raise SessionDied(friendly(detail))
             try:
                 ev = json.loads(raw)
             except ValueError:

@@ -271,7 +271,7 @@ class Mouth {
     this.supported = 'speechSynthesis' in window;
   }
   feed(delta) {
-    if (!settings.speak || !this.supported) return;
+    if (!settings.speak || !this.supported || this.hushed) return;
     this.buf += delta;
     const re = /[.!?…]+["'”’)\]]*\s+|\n+/;
     let m;
@@ -283,7 +283,7 @@ class Mouth {
   }
   flush() { if (this.buf.trim()) this.enqueue(this.buf); this.buf = ''; }
   say(text) {
-    if (!settings.speak || !this.supported) return;
+    if (!settings.speak || !this.supported || this.hushed) return;
     this.flush();
     this.feed(text + ' ');
     this.flush();
@@ -342,6 +342,11 @@ class Mouth {
     this.speaking = true;
     this.onChange(true);
     speechSynthesis.speak(u);
+  }
+  // The user talked over JARVIS: stop, and don't speak the rest of this reply (it still appears on screen).
+  hush() {
+    this.hushed = true;
+    this.cancel();
   }
   cancel() {
     this.gen++;
@@ -566,7 +571,8 @@ function setProgress(text) { $('#progressLine').textContent = text; }
 // ------------------------------------------------------------------ speech wiring
 const mouth = new Mouth((speaking) => {
   app.speaking = speaking;
-  if (!speaking) ears.flush(); // the recognizer heard JARVIS talking: start fresh for the user
+  // The recognizer heard JARVIS talking: start fresh for the user, unless they've already started.
+  if (!speaking && Date.now() - (app.bargeIn || 0) > 1500 && !(app.interim && userTalking(echo.hear(app.interim), false))) ears.flush();
   if (!speaking && app.followUp && !app.busy) {
     app.followUp = false;
     armListening(followUpMs(), false);
@@ -636,33 +642,101 @@ const FILLER_RE = /^(?:u+m+|u+h+|h+m+|a+h+|e+r+|m+h*m+)[.!?]*$/i;
 
 // Echo guard: the microphone hears JARVIS's own voice. Speech recognition rarely transcribes it word for word, so
 // compare word by word with what JARVIS is saying right now (or finished saying a moment ago).
+// ---- telling the user's voice from JARVIS's own (tested by tools/echo_test.mjs) ----
+// The microphone hears JARVIS too, and speech recognition writes its words back differently ("4:30" for "four thirty",
+// "GLAP" for "GLEP"), so compare words loosely: numbers spelled out, shared stems, and the same consonants.
+const NUM1 = 'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' ');
+const NUM10 = ',,twenty,thirty,forty,fifty,sixty,seventy,eighty,ninety'.split(',');
+const ORDS = { one: 'first', two: 'second', three: 'third', five: 'fifth', eight: 'eighth', nine: 'ninth', twelve: 'twelfth' };
+function numWords(n) {
+  if (!Number.isFinite(n) || n >= 1e9) return String(n);
+  if (n < 20) return NUM1[n];
+  if (n < 100) return NUM10[Math.floor(n / 10)] + (n % 10 ? ' ' + NUM1[n % 10] : '');
+  if (n < 1000) return NUM1[Math.floor(n / 100)] + ' hundred' + (n % 100 ? ' ' + numWords(n % 100) : '');
+  if (n < 1e6) return numWords(Math.floor(n / 1000)) + ' thousand' + (n % 1000 ? ' ' + numWords(n % 1000) : '');
+  return numWords(Math.floor(n / 1e6)) + ' million' + (n % 1e6 ? ' ' + numWords(n % 1e6) : '');
+}
+function ordinalWords(n) {
+  const w = numWords(n).split(' ');
+  const last = w.pop();
+  w.push(ORDS[last] || (last.endsWith('y') ? last.slice(0, -1) + 'ieth' : last + 'th'));
+  return w.join(' ');
+}
+function speechNorm(text) {
+  return text.toLowerCase()
+    .replace(/[’‘`]/g, "'")
+    .replace(/(\d),(?=\d{3}\b)/g, '$1')
+    .replace(/\b(\d{1,2}):00\b/g, (_, h) => ` ${numWords(+h)} `)
+    .replace(/\b(\d{1,2}):(\d{2})\b/g, (_, h, m) => ` ${numWords(+h)} ${m[0] === '0' ? 'oh ' : ''}${numWords(+m)} `)
+    .replace(/\b(\d+)(?:st|nd|rd|th)\b/g, (_, n) => ` ${ordinalWords(+n)} `)
+    .replace(/\d+/g, (n) => ` ${numWords(+n)} `)
+    .replace(/%/g, ' percent ').replace(/&/g, ' and ')
+    .replace(/'s\b/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+// Small words carry no evidence either way: everyone says them.
+const SMALL_WORDS = new Set(('the a an and or but of to in on at is are was were be been being it its i you me my your our we he she they them their ' +
+  'there here this that these those for with from so do does did done if as by not no yes can could will would should just about ' +
+  'what which who how when where why then than up out all any some one also have has had get got let im youre thats theres ' +
+  'okay ok oh um uh like well yeah yep sure right now').split(' '));
+const skeleton = (w) => w.replace(/[aeiouyhw]/g, '').replace(/(.)\1+/g, '$1');
+function prefixLen(a, b) { let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++; return i; }
+function sameWord(a, b) {
+  if (a === b) return true;
+  if (a.length < 4 || b.length < 4) return false;
+  const p = prefixLen(a, b);
+  if (p >= 6 || p >= Math.min(a.length, b.length)) return true; // celebrate ~ celebration, email ~ emails
+  const sa = skeleton(a), sb = skeleton(b);
+  return sa.length >= 3 && sa === sb; // GLAP ~ GLEP, Petrosky ~ Petrowski
+}
+// What was heard, set against what JARVIS has just been saying (`said`, already speechNorm'ed). JARVIS's own words at
+// the start ("…what do you need next? Check my email") are cut off, and the rest is judged on its own.
+function hearing(heard, said) {
+  const all = speechNorm(heard).split(' ').filter(Boolean);
+  const ref = [...new Set(said.split(' ').filter(Boolean))];
+  const own = (w) => ref.some((r) => sameWord(w, r));
+  const marks = all.map((w) => (SMALL_WORDS.has(w) || w.length < 3 ? 'small' : own(w) ? 'echo' : 'new'));
+  let cut = 0, echoes = 0;
+  for (let i = 0; i < all.length && marks[i] !== 'new'; i++) if (marks[i] === 'echo') { echoes++; cut = i + 1; }
+  if (echoes < 2) cut = 0;
+  const words = all.slice(cut), m = marks.slice(cut);
+  const phrase = all.join(' ');
+  return {
+    words: words.length,
+    content: m.filter((x) => x !== 'small').length,
+    fresh: m.filter((x) => x === 'new').length,
+    inside: !!phrase && (' ' + said + ' ').includes(' ' + phrase + ' '),
+    cut,
+    rest: words.join(' '),
+  };
+}
+// Is this the user talking (rather than JARVIS's voice coming back)? `strict` while JARVIS is talking.
+function userTalking(h, strict) {
+  if (!h.words || h.inside) return false;
+  if (!h.content) return !h.cut && h.words >= (strict ? 3 : 2); // "are you there"
+  if (strict) return h.fresh / h.content >= 0.5 && ((h.words >= 3 && h.fresh >= 2) || h.words >= 4);
+  return h.fresh >= 2 || (h.fresh >= 1 && h.fresh / h.content >= 0.5);
+}
+// ---- end of voice matching ----
+
 const echo = {
   items: [],
   norm: (s) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim(),
   add(text) {
-    const n = this.norm(text);
+    const n = speechNorm(text);
     const now = Date.now();
     this.items = this.items.filter((i) => !i.end || now - i.end < 10000);
-    const item = { n, joined: n.replace(/ /g, ''), t: now, end: 0 };
+    const item = { n, t: now, end: 0 };
     if (n) this.items.push(item);
     return item;
   },
+  // What JARVIS is saying or said in the last few seconds (late recognition results can still be its voice).
   live() {
     const now = Date.now();
-    return this.items.filter((i) => !i.end || now - i.end < 3000);
+    return this.items.filter((i) => !i.end || now - i.end < 3500);
   },
-  // Share of the heard words that JARVIS is saying (0..1).
-  overlap(heard) {
-    const items = this.live();
-    const h = this.norm(heard);
-    if (!items.length || !h) return 0;
-    const joined = h.replace(/ /g, '');
-    if (items.some((i) => i.n.includes(h) || i.joined.includes(joined))) return 1;
-    let words = h.split(' ').filter((w) => w.length >= 3);
-    if (!words.length) words = h.split(' ');
-    return words.filter((w) => items.some((i) => i.joined.includes(w))).length / words.length;
-  },
-  matches(heard) { return this.norm(heard).length >= 3 && this.overlap(heard) >= 0.6; },
+  said() { return this.live().map((i) => i.n).join(' '); },
+  hear(text) { return hearing(text, this.said()); },
 };
 
 // Show what the user is saying as a caption on the desktop overlay.
@@ -674,30 +748,33 @@ function shareHeard(text, final = false) {
   app.link.send({ type: 'heard', text });
 }
 
-// While JARVIS talks, the microphone hears its voice too, and speech recognition can't tell the two apart.
-// So while it talks, only a clear interrupt counts: its name, "stop", "wait", "hold on". Everything else heard
-// meanwhile is JARVIS itself, and it's thrown away when JARVIS stops talking (ears.flush()).
-const INTERRUPT_RE = /(?:^|[\s,.!?])(stop|enough|be quiet|quiet|shut up|cancel|never ?mind|wait|hold on|hang on|one sec(?:ond)?|excuse me|pause)[\s.,!?]*$/i;
-const HALT_RE = /^(?:stop|enough|be quiet|quiet|shut up|cancel|never ?mind)$/i;
+// While JARVIS talks, the microphone hears its voice as well as the user's. Words that aren't JARVIS's own mean the
+// user is talking over it: it stops talking at once and listens. "Stop" (or "cancel", "never mind"...) also stops the
+// work it's doing. Its own voice is recognized and ignored.
+const HALT_RE = /\b(stop|enough|cancel|never ?mind|shut up|be quiet|quiet)\b/i;
+const HOLD_RE = /\b(wait|hold on|hang on|pause|one sec(?:ond)?|excuse me|no no|listen)\b/i;
 const letters = (t) => t.replace(/[^\p{L}\p{N}]/gu, '').length;
 
-// "Jarvis", "stop", "wait"… at the end of what was heard, unless JARVIS itself just said that word.
+// What to do about something heard while JARVIS is talking: null (its own voice), or how to interrupt.
 function interruptIn(text) {
-  const tail = text.trim().split(/\s+/).slice(-4).join(' ');
-  const wake = tail.match(wakeRegex());
-  const m = wake ? null : tail.match(INTERRUPT_RE);
-  if (!wake && !m) return null;
-  const word = wake ? 'jarvis' : echo.norm(m[1]);
-  const saying = mouth.said && !mouth.said.end ? [mouth.said] : echo.live(); // the sentence being spoken now
-  if (!wake && saying.some((i) => i.n.includes(word))) return null;
-  return { halt: !wake && HALT_RE.test(word) };
+  const said = echo.said();
+  const tail = text.trim().split(/\s+/).slice(-5).join(' ');
+  const word = (re) => { const m = tail.match(re); return m && !(' ' + said + ' ').includes(' ' + speechNorm(m[0]) + ' ') ? m[0] : null; };
+  if (word(HALT_RE)) return { halt: true };
+  if (wakeRegex().test(tail) || word(HOLD_RE)) return { halt: false };
+  return userTalking(hearing(text, said), true) ? { halt: false } : null;
 }
 
 function interruptSpeech(how) {
-  dropPending();
-  if (how.halt) { stopAll(false); if (settings.stayActive) pause(); else disarm(); return; }
-  mouth.cancel(); // stop talking and listen
-  if (settings.stayActive) activate(false); else armListening(8000, false);
+  if (how.halt) {
+    dropPending();
+    stopAll(false); // stop talking and stop the task
+    if (settings.stayActive) pause(); else disarm();
+    return;
+  }
+  app.bargeIn = Date.now();
+  mouth.hush(); // stop talking, and stay quiet for the rest of this reply; keep listening to the user
+  if (settings.stayActive) activate(false); else armListening(10000, false);
 }
 
 // Everything said in one go becomes one request: wait for a short pause (longer if the sentence trails off
@@ -728,49 +805,57 @@ function dropPending() {
 function onFinal(text) {
   const t = text.trim();
   if (!t) return;
+  let cmd = t;
   if (app.speaking) {
     const how = interruptIn(t);
-    if (how) interruptSpeech(how);
-    return;
+    if (!how) return; // JARVIS's own voice
+    interruptSpeech(how);
+    if (how.halt) return;
   }
-  if (echo.matches(t)) return; // the tail end of JARVIS's own voice
+  if (echo.live().length) {
+    const h = echo.hear(t);
+    if (!userTalking(h, false)) return; // the tail end of JARVIS's own voice
+    cmd = h.rest; // drop JARVIS's words picked up just before the user's
+  }
 
   // "stop" stops whatever JARVIS is doing and pauses it until the wake word.
-  if (isStop(t)) {
+  if (isStop(cmd)) {
     dropPending();
     stopAll(false);
     if (settings.stayActive) pause(); else disarm();
     return;
   }
 
-  const m = t.match(wakeRegex());
+  const m = cmd.match(wakeRegex());
   if (m) {
     // "Jarvis, open Notepad" or "Open Notepad, Jarvis": take the words after the wake word, else before it.
-    const after = t.slice(m.index + m[0].length).trim();
-    const before = t.slice(0, m.index).replace(/[\s,.!?:;-]+$/, '').trim();
-    const cmd = letters(after) >= 2 ? after : before;
+    const after = cmd.slice(m.index + m[0].length).trim();
+    const before = cmd.slice(0, m.index).replace(/[\s,.!?:;-]+$/, '').trim();
+    const said = letters(after) >= 2 ? after : before;
     if (settings.stayActive) activate(); else if (!app.awaiting) armListening(10000);
-    if (letters(cmd) >= 2) queueSpeech(cmd);
+    if (letters(said) >= 2) queueSpeech(said);
     return;
   }
 
-  if (FILLER_RE.test(t) || letters(t) < 2) return;
+  if (FILLER_RE.test(cmd) || letters(cmd) < 2) return;
   if (app.active || app.awaiting) {
     if (app.awaiting) { clearTimeout(awaitTimer); awaitTimer = setTimeout(disarm, 10000); }
-    queueSpeech(t);
+    queueSpeech(cmd);
   }
   // Otherwise JARVIS is paused and this wasn't addressed to it: ignore.
 }
 
 function onInterim(text) {
   const el = $('#interim');
+  app.interim = text || '';
   if (!text) { if (!pending.text) el.textContent = ''; return; }
   if (app.speaking) {
     const how = interruptIn(text);
-    if (how) interruptSpeech(how);
-    return; // anything else heard while JARVIS talks is JARVIS itself
+    if (!how) return; // JARVIS's own voice
+    interruptSpeech(how);
+    if (how.halt) return;
   }
-  if (echo.matches(text)) return;
+  if (echo.live().length && !userTalking(echo.hear(text), false)) return;
   const addressed = wakeRegex().test(text);
   if (addressed || app.active || app.awaiting) {
     el.textContent = (pending.text ? pending.text + ' ' : '') + text;
@@ -855,6 +940,7 @@ function submitCommand(text) {
   if (!text) return;
   app.lastUserEl = addMsg('user', text);
   mouth.cancel();
+  mouth.hushed = false;
   app.replyEl = null;
   app.replyText = '';
   app.followUp = false;

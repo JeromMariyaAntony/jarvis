@@ -25,7 +25,7 @@ out loud. It works like ChatGPT's *Skydive* and runs on your own Windows PC, pow
 | **Fast paths** | Launches apps, opens sites and runs PowerShell directly instead of clicking around, so common requests finish in seconds. |
 | **Claude Code jobs** | Coding and project work (apps, websites, scripts, bug fixes, refactors) goes to Claude Code running headless in the background. JARVIS stays free and announces the result when it's done. |
 | **Web knowledge** | Web search and page reading for news, weather, prices and scores. |
-| **Talks like Claude** | Warm, natural replies in a neural voice (Edge's "Natural" voices on Windows). It stays active: everything you say is a command, with no wake word needed, until you say "stop". Then it pauses until you say "Jarvis" again. It waits until you've finished a sentence (longer if you trail off on "and" or "because") and sends it as one request. While it's talking, say "Jarvis", "wait" or "stop" to cut in; anything else the mic picks up while it talks is its own voice and is ignored. |
+| **Talks like Claude** | Warm, natural replies in a neural voice (Edge's "Natural" voices on Windows). It stays active: everything you say is a command, with no wake word needed, until you say "stop". Then it pauses until you say "Jarvis" again. It waits until you've finished a sentence (longer if you trail off on "and" or "because") and sends it as one request. Talk over it and it stops talking at once and listens, and the rest of that answer stays on screen. "Stop" (or "cancel", "never mind") also stops the work it's doing. It tells its own voice from yours by comparing words loosely ("4:30" and "four thirty" count as the same), so it doesn't answer itself. |
 | **Shows its work** | While JARVIS operates your computer, the screen edges glow, the pointer glides visibly to each target, a ring marks every click, a sweep shows when it reads the screen, a frame marks what it zooms into, and captions show each step, what it says and what you say. The overlay ignores the mouse and is hidden from screenshots, so JARVIS never sees it. Preview: `python agent/overlay.py --demo`. |
 | **Phone** | Use JARVIS on your phone, either on its own (browser mode) or as a remote control for your laptop through a secure tunnel. |
 
@@ -133,10 +133,13 @@ JARVIS operates your real computer with your permissions. Built-in guardrails:
 | `JARVIS_BRAIN` | `auto` | `auto` (the API when a key or sign-in exists, otherwise Claude Code), `api` or `claude_code`. |
 | `JARVIS_MODEL` | `claude-opus-5-5` | Claude model for the API mode. |
 | `JARVIS_CC_MODEL` | `claude-opus-5-5` | Model for Claude Code mode (empty: Claude Code's default for your plan). |
+| `JARVIS_CC_CHROME` | `true` | Let Claude Code use Claude in Chrome, so JARVIS reads and works websites in your own signed-in Chrome as text (much faster and more accurate than screenshots). |
 | `JARVIS_WAKE_LISTENER` | `true` | While no JARVIS window is open, listen for "Jarvis" (offline, Windows only) and open the window. |
 | `JARVIS_OVERLAY` | `true` | Show JARVIS's work on screen (glow, pointer, click rings, captions). Windows only. |
 | `JARVIS_CURSOR_GLIDE` | `0.3` | Longest pointer glide in seconds, so you can follow it. `0` jumps instantly. |
 | `JARVIS_PORT` | `8765` | Local port. |
+
+JARVIS keeps notes about you (which inbox "my university email" means, words the speech recognizer usually gets wrong) in `CLAUDE.md` in its workspace folder (`~/JarvisProjects`). Claude Code loads it at the start of every session, and JARVIS adds to it as it learns. It stays on your computer and isn't part of this repo.
 
 **Cost:** JARVIS uses Claude Opus 5.5 ($4 input / $20 output per million tokens; cached input is much cheaper). Each screenshot is about 1,400 input tokens, so a simple command costs a cent or two and a long multi-step task more. Turbo mode doubles the token price. Claude Code mode and Claude Code jobs use your Claude plan instead, with no API charges.
 
